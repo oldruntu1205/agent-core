@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Agent Core</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2129;--mut:#6b7280;--line:#e5e7eb;--acc:#2563eb;--ok:#16a34a;--bad:#dc2626;--warn:#d97706;--chip:#eef2ff}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--fg:#e6e8eb;--mut:#9aa1ac;--line:#2a2f3a;--acc:#60a5fa;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--chip:#1e2533}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg);padding-bottom:calc(68px + env(safe-area-inset-bottom))}
+header{position:sticky;top:0;z-index:5;background:var(--bg);padding:12px 16px 10px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;flex:1}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mut);flex:none}
+.dot.on{background:var(--ok)}.dot.off{background:var(--bad)}
+main{padding:12px 16px;max-width:760px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px}
+textarea,input,select{width:100%;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}
+textarea{min-height:96px;resize:vertical}
+.row{display:flex;gap:8px;align-items:center;margin-top:8px}
+.row>*{flex:1;min-width:0}
+button{font:inherit;border:0;border-radius:8px;padding:10px 14px;background:var(--acc);color:#fff;cursor:pointer}
+button.ghost{background:transparent;color:var(--acc);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+.chip{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--chip);font-size:12px;margin:0 4px 2px 0}
+.st-done{color:var(--ok)}.st-failed{color:var(--bad)}.st-running,.st-planning{color:var(--acc)}.st-queued,.st-pending,.st-skipped{color:var(--mut)}
+.mut{color:var(--mut);font-size:13px}
+.title{font-weight:600;cursor:pointer;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.tog{cursor:pointer}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border-radius:8px;padding:10px;font:13px/1.5 ui-monospace,Consolas,monospace;max-height:55vh;overflow:auto;margin:8px 0 0}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
+nav button{flex:1;background:none;color:var(--mut);border-radius:0;padding:8px 0 10px;font-size:12px;display:flex;flex-direction:column;align-items:center;gap:2px}
+nav button.on{color:var(--acc)}
+nav .ic{font-size:20px;line-height:1}
+.badge{background:var(--bad);color:#fff;border-radius:999px;font-size:10px;padding:0 5px;margin-left:3px}
+.banner{background:var(--warn);color:#000;padding:6px 16px;font-size:13px;text-align:center}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:var(--acc)}
+.bar.w i{background:var(--warn)}.bar.x i{background:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:right;padding:6px 4px;border-bottom:1px solid var(--line);white-space:nowrap}th:first-child,td:first-child{text-align:left}
+th{color:var(--mut);font-weight:500}
+.spark{display:flex;align-items:flex-end;gap:3px;height:64px;margin-top:10px}.spark i{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:2px;opacity:.85}
+.sub{border-left:3px solid var(--line);padding:4px 0 4px 10px;margin:8px 0}
+.sub.st-done{border-color:var(--ok)}.sub.st-failed{border-color:var(--bad)}.sub.st-running{border-color:var(--acc)}
+.sub,.sub *{color:var(--fg)}.sub .mut{color:var(--mut)}
+.empty{text-align:center;color:var(--mut);padding:32px 0}
+.kpi{display:flex;gap:10px}.kpi>div{flex:1}.kpi b{font-size:22px;display:block}
+#toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:#111;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;max-width:90vw}
+#toast.show{opacity:.94}
+details summary{cursor:pointer;color:var(--acc);font-size:13px;margin-top:4px}
+</style>
+<style>
+/* ===== V5 MISSION CONTROL ===== */
+:root{
+  --bg:#050806; --card:#0a1210; --fg:#d6f0e4; --mut:#5f7f74; --line:#16302a;
+  --acc:#43ff9e; --ok:#43ff9e; --bad:#ff4d4d; --warn:#ffc857; --chip:#0f1d19;
+  --mono:"JetBrains Mono","Cascadia Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+body{
+  font-family:var(--mono); font-size:13px; letter-spacing:.02em;
+  background:
+    radial-gradient(900px 600px at 18% -6%, rgba(67,255,158,.07), transparent 60%),
+    radial-gradient(700px 500px at 96% 98%, rgba(77,226,255,.05), transparent 60%),
+    var(--bg);
+  color:var(--fg);
+}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:9;
+  background:repeating-linear-gradient(to bottom, rgba(67,255,158,.03) 0 1px, transparent 1px 4px)}
+
+/* 顶部状态条 */
+header{position:sticky;top:0;z-index:6;background:rgba(5,8,6,.92);backdrop-filter:blur(6px);
+  border-bottom:1px solid var(--line);padding:9px 14px;gap:14px;display:flex;align-items:center}
+.hd-brand{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
+.hd-brand b{font-size:13px;letter-spacing:.16em;color:#eafff5;white-space:nowrap}
+.hd-brand .sub2{color:var(--mut);font-size:10px;letter-spacing:.2em;white-space:nowrap}
+.hd-stats{display:flex;gap:14px;align-items:center}
+.hd-stats .kv{display:flex;flex-direction:column;align-items:flex-end;line-height:1.1}
+.hd-stats .kv span{color:var(--mut);font-size:9px;letter-spacing:.18em}
+.hd-stats .kv b{font-size:12px;color:#eafff5;font-variant-numeric:tabular-nums}
+.dot{width:7px;height:7px;border-radius:1px;background:#233b33;box-shadow:none;flex:none}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.off{background:var(--bad);box-shadow:0 0 8px var(--bad)}
+
+/* 面板 */
+main{max-width:1180px;padding:14px 14px 30px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:0;
+  padding:12px 14px;margin-bottom:10px;position:relative}
+.card::before,.card::after{content:"";position:absolute;width:10px;height:10px;
+  border:1px solid rgba(67,255,158,.45);pointer-events:none}
+.card::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+.card::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+
+.title{font-weight:500;font-size:14px;letter-spacing:.01em;color:#eafff5}
+.tog:hover .title{color:var(--acc)}
+
+.chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:0;
+  background:var(--chip);border:1px solid var(--line);font-size:10px;letter-spacing:.1em;
+  color:#a9c9bd;margin:0 4px 3px 0}
+.st-done{color:var(--ok)} .st-failed{color:var(--bad)} .st-running{color:var(--acc)}
+.st-planning,.st-queued,.st-pending,.st-skipped{color:var(--mut)}
+.mut{color:var(--mut);font-size:11px;letter-spacing:.04em}
+
+button{background:var(--acc);color:#04140c;border-radius:0;font-weight:600;
+  letter-spacing:.08em;font-size:12px;padding:9px 14px}
+button.ghost{background:transparent;color:var(--acc);border:1px solid rgba(67,255,158,.4)}
+textarea,input,select{background:#04100c;color:var(--fg);border:1px solid var(--line);
+  border-radius:0;font-family:var(--mono);font-size:12.5px}
+textarea:focus,input:focus,select:focus{outline:1px solid rgba(67,255,158,.5);outline-offset:0}
+
+pre{background:#04100c;border:1px solid var(--line);border-radius:0;color:#bdf5dc;
+  font-size:11.5px;max-height:46vh}
+table{font-size:11.5px;font-family:var(--mono)}
+th{color:var(--mut);font-size:9.5px;letter-spacing:.18em;font-weight:400;
+  border-bottom:1px solid var(--line);padding:5px 6px}
+td{border-bottom:1px solid rgba(22,48,42,.75);padding:6px}
+tr:last-child td{border-bottom:0}
+
+.sub{border-left:2px solid var(--line);padding:6px 0 6px 10px;margin:7px 0;background:rgba(67,255,158,.02)}
+.sub.st-done{border-color:var(--ok)} .sub.st-failed{border-color:var(--bad)}
+.sub.st-running{border-color:var(--acc)}
+
+.bar{height:4px;background:#0f1d19;border-radius:0;overflow:hidden}
+.bar i{background:linear-gradient(90deg,var(--ok),#4de2ff)}
+.kpi b{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:20px;color:#eafff5}
+.empty{color:var(--mut);padding:34px 0;font-size:12px;letter-spacing:.1em}
+.banner{background:var(--warn);color:#000;font-weight:600;letter-spacing:.06em}
+details summary{color:var(--acc);font-size:11px;letter-spacing:.08em}
+#toast{background:#04100c;border:1px solid rgba(67,255,158,.5);color:var(--ok);
+  border-radius:0;font-family:var(--mono);font-size:12px}
+
+/* 底部导航 */
+nav{background:rgba(5,8,6,.96);border-top:1px solid var(--line);backdrop-filter:blur(6px)}
+nav button{color:var(--mut);font-family:var(--mono);font-size:10px;letter-spacing:.14em;padding:7px 0 9px}
+nav button.on{color:var(--acc)}
+nav .ic{font-size:16px;filter:grayscale(1) brightness(1.6)}
+nav button.on .ic{filter:none}
+
+/* 运行头 */
+.runhd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.runhd .rid{color:var(--mut);font-size:10px;letter-spacing:.18em}
+.runhd .spacer{flex:1}
+
+/* 执行器灯阵 */
+.ledrow{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:0 0 10px}
+.led{display:flex;align-items:center;gap:7px;border:1px solid var(--line);
+  background:rgba(67,255,158,.02);padding:6px 8px;font-size:10px;letter-spacing:.08em}
+.led i{width:6px;height:6px;background:var(--ok);box-shadow:0 0 7px var(--ok);flex:none}
+.led.idle i{background:#233b33;box-shadow:none}
+.led b{font-weight:500;color:#dff7ee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.led span{margin-left:auto;color:var(--mut);font-size:9px;letter-spacing:.12em}
+@media(max-width:760px){
+  .ledrow{grid-template-columns:repeat(2,1fr)}
+  .hd-stats .kv:nth-child(3){display:none}
+}
+</style>
+</head>
+<body>
+<div id="banner" class="banner" hidden></div>
+<header>
+  <div class="hd-brand">
+    <span id="conn" class="dot"></span>
+    <b>AGENT-CORE</b>
+    <span class="sub2">TEAM OPS</span>
+  </div>
+  <div class="hd-stats">
+    <div class="kv"><span>EXEC</span><b id="h-exec">—</b></div>
+    <div class="kv"><span>TODAY</span><b id="cost">—</b></div>
+    <div class="kv"><span>PENDING</span><b id="h-pend">—</b></div>
+  </div>
+</header>
+<main id="view"></main>
+<nav id="nav"></nav>
+<div id="toast"></div>
+<script>
+"use strict";
+/* 受限环境（沙箱 iframe、隐私模式）下 storage / history 可能直接抛异常 */
+const store=(()=>{const mem={};const get=k=>{try{return window[k]}catch(e){return null}};
+  const mk=name=>({get(k){try{const s=get(name);if(s)return s.getItem(k)}catch(e){}return mem[name+k]??null},
+    set(k,v){try{const s=get(name);if(s)return s.setItem(k,v)}catch(e){}mem[name+k]=String(v)},
+    del(k){try{const s=get(name);if(s)return s.removeItem(k)}catch(e){}delete mem[name+k]}});
+  return{local:mk("localStorage"),session:mk("sessionStorage")}})();
+function setHash(h){try{history.replaceState(null,"",h)}catch(e){}}
+function reload(){try{reload()}catch(e){}}
+const TABS=[["tasks","📝","任务"],["plans","🧩","计划"],["team","👥","团队"],["memory","🧠","记忆"],["usage","💰","费用"],["status","⚙️","状态"]];
+const ST={queued:"排队中",running:"运行中",done:"完成",failed:"失败",skipped:"已跳过",pending:"等待",planning:"规划中",
+  auditing:"审计中",rework:"打回重做",delivered:"已交付"};
+const PURPOSE={task:"任务执行",route:"路由判断",plan:"任务拆解",merge:"结果汇总"};
+const BILL={token:"按量计费",subscription:"订阅制",none:"不计费"};
+const S={es:false,teamItems:[],tab:"tasks",token:store.local.get("ac_token")||"",demo:false,status:null,open:new Set(),cache:{},html:"",timer:null,ticking:false};
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money=v=>v==null?"-":"¥"+Number(v).toFixed(Number(v)>=1?2:4);
+const num=v=>Number(v||0).toLocaleString();
+function ago(iso){if(!iso)return"";const s=(Date.now()-new Date(iso).getTime())/1000;if(isNaN(s))return"";if(s<60)return"刚刚";if(s<3600)return Math.floor(s/60)+" 分钟前";if(s<86400)return Math.floor(s/3600)+" 小时前";return String(iso).slice(5,16).replace("T"," ")}
+function dur(s){s=Number(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h} 小时 ${m} 分`:`${m} 分钟`}
+function toast(m){const t=$("#toast");t.textContent=m;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),2400)}
+
+/* ---------- API ---------- */
+class AuthError extends Error{}
+async function api(path,{method="GET",body}={}){
+  if(S.demo)return DEMO.handle(method,path,body);
+  const headers={"Content-Type":"application/json"};
+  if(S.token)headers.Authorization="Bearer "+S.token;
+  const r=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+  if(r.status===401)throw new AuthError("unauthorized");
+  let data;try{data=await r.json()}catch(e){throw new Error("服务器返回的不是 JSON（HTTP "+r.status+"）")}
+  if(!r.ok){const d=data.error||data.detail;throw new Error(typeof d==="string"?d:JSON.stringify(d||("HTTP "+r.status)))}
+  return data;
+}
+
+/* ---------- 外壳 ---------- */
+let ES=null;
+function connectEvents(){
+  if(S.demo||typeof EventSource==="undefined")return;
+  if(location.search.indexOf("nosse")>=0)return;   // ?nosse=1：截图/排障时关闭长连接
+  try{
+    const q=S.token?"?token="+encodeURIComponent(S.token):"";
+    ES=new EventSource("/api/events"+q);
+  }catch(e){return}
+  ES.onopen=()=>{S.es=true;if(S.timer){clearInterval(S.timer);S.timer=setInterval(tick,15000)}};
+  ES.onmessage=(ev)=>{
+    let d=null;try{d=JSON.parse(ev.data)}catch(e){return}
+    if(d&&d.type==="team"){
+      S.teamItems=d.items||[];
+      if(S.tab==="team"){
+        const list=S.teamItems;
+        for(const r of list)if(!["delivered","failed"].includes(r.state)&&!S.open.has(r.id))S.open.add(r.id);
+        if(!S.autoTeam&&list.length){S.autoTeam=true;S.open.add(list[0].id)}
+        const leds=$("#teamleds");
+        if(leds&&S.status){leds.innerHTML=(S.status.harnesses||[]).map(h=>`<div class="led ${h.healthy===false?"idle":""}"><i></i><b>${esc(h.name)}</b><span>${h.running||0}/${h.max_concurrency||1}</span></div>`).join("")}
+        // 已完成的任务补详情（只补一次）
+        (async()=>{
+          for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&(r.state==="delivered"||r.state==="failed")){
+            try{S.cache["team:"+r.id]=await api("/api/team/"+encodeURIComponent(r.id))}catch(e){}
+          }
+          paint(list.length?list.map(teamCard).join(""):'<div class="empty">还没有团队任务，在上面写一个业务目标试试</div>');
+        })();
+      }
+    }
+  };
+  ES.onerror=()=>{S.es=false;if(S.timer){clearInterval(S.timer);S.timer=setInterval(tick,3000)}};
+}
+function renderNav(){
+  $("#nav").innerHTML=TABS.map(([k,ic,l])=>`<button data-tab="${k}" class="${k===S.tab?"on":""}"><span class="ic">${ic}</span><span>${l}${k==="memory"?'<span id="badge"></span>':""}</span></button>`).join("");
+  updateBadge();
+}
+function go(tab){S.tab=tab;setHash("#"+tab);renderNav();mount();tick()}
+function updateBadge(){const b=$("#badge"),n=S.status?.pending_proposals||0;if(b)b.innerHTML=n?`<span class="badge">${n}</span>`:""}
+function header(ok){
+  $("#conn").className="dot "+(ok?"on":"off");
+  const s=S.status;if(!s)return;
+  const hs=s.harnesses||[],alive=hs.filter(h=>h.healthy!==false).length;
+  const e=$("#h-exec"),c=$("#cost"),p=$("#h-pend");
+  if(e)e.textContent=`${alive}/${hs.length}`;
+  if(c)c.textContent=money(s.today_cost||0);
+  if(p)p.textContent=String(s.pending_proposals??0);
+  updateBadge();
+}
+function mount(){S.html="";$("#view").innerHTML=VIEWS[S.tab].skeleton();VIEWS[S.tab].bind?.()}
+function paint(html){if(html===S.html)return;S.html=html;const box=$("#list");if(box)box.innerHTML=html}
+async function tick(){
+  if(document.hidden||S.ticking)return;
+  S.ticking=true;
+  try{S.status=await api("/api/status");header(true);await VIEWS[S.tab].refresh()}
+  catch(e){if(e instanceof AuthError)return showLogin();header(false);console.warn(e)}
+  finally{S.ticking=false}
+}
+function showLogin(){
+  clearInterval(S.timer);$("#nav").innerHTML="";
+  $("#view").innerHTML=`<div class="card"><b>需要访问令牌</b><p class="mut">令牌在 config.yaml 的 console.token 里；也可以直接打开启动时终端打印的链接。</p><input id="tok" type="password" placeholder="粘贴 token" autocomplete="off"><div class="row"><button id="login">进入</button></div></div>`;
+  $("#login").onclick=()=>{store.local.set("ac_token",$("#tok").value.trim());reload()};
+}
+
+/* ---------- 各页面 ---------- */
+const VIEWS={
+tasks:{
+  skeleton:()=>`<div class="card">
+    <textarea id="prompt" placeholder="描述任务，例如：给 project-x 的 utils.py 补单元测试"></textarea>
+    <div class="row"><select id="harness"><option value="">自动路由</option>${(S.status?.harnesses||[]).map(h=>`<option value="${esc(h.name)}">${esc(h.name)}</option>`).join("")}</select><input id="project" placeholder="项目（可选）"></div>
+    <div class="row"><button id="send">提交任务</button><button id="sendPlan" class="ghost">拆解后并行执行</button></div>
+  </div><div id="list"><div class="empty">加载中…</div></div>`,
+  bind(){
+    const p=$("#prompt");p.value=store.session.get("draft")||"";p.oninput=()=>store.session.set("draft",p.value);
+    const submit=async asPlan=>{
+      const text=p.value.trim();if(!text)return toast("先写任务内容");
+      const btns=[$("#send"),$("#sendPlan")];btns.forEach(b=>b.disabled=true);
+      try{
+        if(asPlan){const r=await api("/api/plans",{method:"POST",body:{prompt:text}});S.open.add(r.id);store.session.del("draft");toast("已提交，正在拆解");return go("plans")}
+        const r=await api("/api/tasks",{method:"POST",body:{prompt:text,harness:$("#harness").value||null,project:$("#project").value.trim()||null}});
+        S.open.add(r.id);p.value="";store.session.del("draft");toast("已提交");tick();
+      }catch(e){toast("提交失败："+e.message)}
+      finally{btns.forEach(b=>b.disabled=false)}
+    };
+    $("#send").onclick=()=>submit(false);$("#sendPlan").onclick=()=>submit(true);
+  },
+  async refresh(){
+    const list=await api("/api/tasks?limit=50");
+    for(const t of list)if(S.open.has(t.id)&&(t.status==="done"||t.status==="failed")&&!S.cache[t.id]){try{S.cache[t.id]=await api("/api/tasks/"+encodeURIComponent(t.id))}catch(e){}}
+    paint(list.length?list.map(taskCard).join(""):'<div class="empty">还没有任务，在上面写一个试试</div>');
+  }
+},
+plans:{
+  skeleton:()=>`<div class="card mut">在「任务」页点"拆解后并行执行"创建计划。没有依赖的子任务会同时运行。</div><div id="list"><div class="empty">加载中…</div></div>`,
+  async refresh(){const list=await api("/api/plans");paint(list.length?list.map(planCard).join(""):'<div class="empty">还没有拆解计划</div>')}
+},
+team:{
+  skeleton:()=>`<div class="card">
+    <textarea id="goal" placeholder="描述一项业务，例如：把 README 里各 harness 的可用状态整理成一页对外说明，2 版文案各不超过 80 字"></textarea>
+    <div class="row"><button id="sendTeam">交给团队</button><span class="mut">指挥官拆解 → 按角色分派 → 独立审计 → 交付</span></div>
+  </div><div id="list"><div class="empty">加载中…</div></div><div class="ledrow" id="teamleds"></div>`,
+  bind(){
+    const g=$("#goal");
+    $("#sendTeam").onclick=async()=>{
+      const text=g.value.trim();if(!text)return toast("先写业务目标");
+      const b=$("#sendTeam");b.disabled=true;
+      try{const r=await api("/api/team",{method:"POST",body:{prompt:text}});
+        S.open.add(r.id);g.value="";toast("已交给团队，正在规划");tick();}
+      catch(e){toast("提交失败："+e.message)}
+      finally{b.disabled=false}
+    };
+  },
+  async refresh(){
+    const leds=$("#teamleds");
+    if(leds&&S.status){leds.innerHTML=(S.status.harnesses||[]).map(h=>`<div class="led ${h.healthy===false?"idle":""}"><i></i><b>${esc(h.name)}</b><span>${h.running||0}/${h.max_concurrency||1}</span></div>`).join("")}
+    const list=await api("/api/team");
+    if(!S.autoTeam&&list.length){S.autoTeam=true;if(!S.open.has(list[0].id))S.open.add(list[0].id)}
+    for(const r of list)if(!["delivered","failed"].includes(r.state)&&!S.open.has(r.id))S.open.add(r.id)
+    for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&(r.state==="delivered"||r.state==="failed")){
+      try{S.cache["team:"+r.id]=await api("/api/team/"+encodeURIComponent(r.id))}catch(e){}
+    }
+    paint(list.length?list.map(teamCard).join(""):'<div class="empty">还没有团队任务，在上面写一个业务目标试试</div>');
+  }
+},
+memory:{
+  skeleton:()=>`<div class="card mut">agent 提交的长期记忆，通过后合并进 shared/facts/，之后的任务会自动带上。</div><div id="list"><div class="empty">加载中…</div></div>`,
+  async refresh(){const list=await api("/api/proposals");paint(list.length?list.map(propCard).join(""):'<div class="empty">没有待审核的记忆提议 🎉</div>')}
+},
+usage:{
+  skeleton:()=>`<div id="list"><div class="empty">加载中…</div></div>`,
+  async refresh(){paint(usageView(await api("/api/usage")))}
+},
+status:{
+  skeleton:()=>`<div id="list"></div>`,
+  async refresh(){paint(statusView(S.status))}
+}};
+
+function taskCard(t){
+  const open=S.open.has(t.id),d=S.cache[t.id];
+  const chips=[`<span class="chip st-${esc(t.status)}">${ST[t.status]||esc(t.status)}</span>`,t.harness&&`<span class="chip">${esc(t.harness)}</span>`,
+    t.project&&`<span class="chip">#${esc(t.project)}</span>`,t.source==="plan"&&`<span class="chip">子任务</span>`].filter(Boolean).join("");
+  const meta=[ago(t.created),t.seconds!=null&&t.seconds+"s",t.cost?money(t.cost):""].filter(Boolean).join(" · ");
+  let body="";
+  if(open){
+    if(d){body=`<pre>${esc(d.output||d.error||"（没有输出）")}</pre>`;if(d.output&&d.error)body+=`<pre class="st-failed">${esc(d.error)}</pre>`}
+    else body=`<div class="mut" style="margin-top:6px">${t.status==="queued"?"排队中…":t.status==="running"?"执行中…":"加载中…"}</div>`;
+  }else if(t.preview||t.error)body=`<div class="mut" style="margin-top:4px">${esc(String(t.preview||t.error).slice(0,120))}</div>`;
+  return `<div class="card"><div class="tog" data-toggle="${esc(t.id)}"><div class="title">${esc(t.prompt)}</div><div style="margin-top:6px">${chips}<span class="mut">${meta}</span></div></div>${body}</div>`;
+}
+
+function planCard(p){
+  const n=p.subtasks.length,done=p.subtasks.filter(s=>s.status==="done").length,open=S.open.has(p.id);
+  let body="";
+  if(open){
+    body=p.subtasks.map(s=>`<div class="sub st-${esc(s.status)}"><b>${esc(s.id)}</b> <span class="chip">${esc(s.harness||"auto")}</span><span class="chip st-${esc(s.status)}">${ST[s.status]||esc(s.status)}</span>${s.deps.length?`<span class="mut">依赖 ${esc(s.deps.join("、"))}</span>`:""}
+      <div style="margin-top:2px">${esc(s.prompt)}</div>${s.output||s.error?`<details><summary>查看结果</summary><pre>${esc(s.output||s.error)}</pre></details>`:""}</div>`).join("");
+    if(p.final)body+=`<div style="margin-top:10px"><b>最终结果</b><pre>${esc(p.final)}</pre></div>`;
+    if(p.error)body+=`<pre class="st-failed">${esc(p.error)}</pre>`;
+    if(!n&&p.state==="planning")body+=`<div class="mut" style="margin-top:6px">正在拆解任务…</div>`;
+  }
+  const meta=[ago(p.created),n?`${done}/${n} 子任务`:"",p.cost?money(p.cost):""].filter(Boolean).join(" · ");
+  return `<div class="card"><div class="tog" data-toggle="${esc(p.id)}"><div class="title">${esc(p.goal)}</div>
+    <div style="margin-top:6px"><span class="chip st-${esc(p.state)}">${ST[p.state]||esc(p.state)}</span><span class="mut">${meta}</span></div>
+    ${n?`<div class="bar"><i style="width:${done/n*100}%"></i></div>`:""}</div>${body}</div>`;
+}
+
+function teamCard(r){
+  const open=S.open.has(r.id),d=S.cache["team:"+r.id];
+  const CS={planning:"st-planning",running:"st-running",auditing:"st-running",rework:"st-running",delivered:"st-done",failed:"st-failed"};
+  const LB={planning:"规划中",running:"执行中",auditing:"审计中",rework:"打回重做",delivered:"已交付",failed:"失败"};
+  const a=r.audit||{};
+  const vchip=a.verdict?`<span class="chip ${a.verdict==="pass"?"st-done":"st-failed"}">审计${a.verdict==="pass"?"通过":"未通过"}</span>`:"";
+  const head=`<div class="tog" data-toggle="${esc(r.id)}">
+    <div class="runhd"><span class="rid">RUN · ${esc(r.id)}</span>
+      <span class="chip ${CS[r.state]||"st-pending"}">${LB[r.state]||esc(r.state)}</span>${vchip}
+      <span class="spacer"></span><span class="mut">${ago(r.created)}${r.cost!=null?" · "+money(r.cost):""}</span></div>
+    <div class="title">${esc(r.goal)}</div></div>`;
+  const LIVE=["planning","running","auditing","rework"];
+  const live=LIVE.includes(r.state);
+  if(!open&&!live)return `<div class="card">${head}</div>`;
+  if(!d&&live){
+    const ts=r.tasks||[];
+    const done=ts.filter(t=>["done","skipped"].includes(t.status)).length;
+    const bad=ts.filter(t=>t.status==="failed").length;
+    const pct=ts.length?Math.round((done+bad)/ts.length*100):(r.state==="planning"?4:8);
+    const mins=Math.max(0,Math.round((Date.now()-new Date(r.created).getTime())/1000));
+    const el=mins>=60?`${Math.floor(mins/60)}m${String(mins%60).padStart(2,"0")}s`:`${mins}s`;
+    const phase=({planning:"指挥官拆解中",running:"执行中",auditing:"审计中",rework:"打回重做"})[r.state]||r.state;
+    const rows=ts.length?ts.map(t=>`<tr><td>${esc(t.id)}</td><td>${esc(t.role)}</td><td>${esc(t.harness||"-")}</td>
+        <td class="g">${esc(t.prompt||"")}<small>${esc([t.needs_exec?"需自验证":"",t.needs_write?"需写文件":"",(t.verify||[]).map(v=>"exit="+v.exit).join(" ")].filter(Boolean).join(" · "))}</small></td>
+        <td><span class="st ${({done:"ok",failed:"bad",running:"live",pending:"idle",skipped:"idle"})[t.status]||"idle"}">${ST[t.status]||esc(t.status)}</span></td></tr>`).join("")
+      :'<tr><td colspan="5" class="mut">指挥官正在拆解任务…</td></tr>';
+    return `<div class="card">${head}<div class="mission">
+      <section class="p span3">
+        <div class="hd2"><span>LIVE PROGRESS · ${esc(phase)}</span><span>${done}/${ts.length} 完成 · 用时 ${el}</span></div>
+        <div class="bd">
+          <div class="bar" style="height:5px"><i style="width:${pct}%"></i></div>
+          <table class="mb" style="margin-top:8px">
+            <tr><th>ID</th><th>ROLE</th><th>EXECUTOR</th><th>GOAL</th><th>STATE</th></tr>
+            ${rows}
+          </table>
+        </div>
+      </section></div></div>`;
+  }
+  if(!d)return `<div class="card">${head}</div>`;
+
+  const tasks=d.tasks||[],acc=d.acceptance||[],ck=a.checklist||[],fd=a.findings||[];
+  const passed=ck.filter(c=>c.status==="pass").length,total=ck.length||acc.length||0;
+  const verif=(tasks.flatMap(t=>t.verify||[]).map(v=>"exit="+v.exit).join(" / "))||"未触发";
+
+  const radar=`<section class="p">
+    <div class="hd2"><span>RUN RADAR</span><span>${esc(r.id)}</span></div>
+    <div class="bd">
+      <div class="radar"><span class="rdot" style="top:26%;left:63%"></span><span class="rdot" style="top:58%;left:29%"></span>
+        <div class="rc"><b>${passed}/${total}</b><span>ACCEPT</span></div></div>
+      <div class="kv2">
+        <span class="k">VERDICT</span><span class="v ${a.verdict==="pass"?"ok":"bad"}">${esc(a.verdict||"-")}</span>
+        <span class="k">AUDITOR</span><span class="v">${esc(a.harness||"-")}</span>
+        <span class="k">COST</span><span class="v">${d.cost!=null?money(d.cost):"-"}</span>
+        <span class="k">VERIFY</span><span class="v">${esc(verif)}</span>
+      </div>
+    </div></section>`;
+
+  const board=`<section class="p">
+    <div class="hd2"><span>MISSION BOARD</span><span>${tasks.length} TASK</span></div>
+    <div class="bd"><table class="mb">
+      <tr><th>ID</th><th>ROLE</th><th>EXECUTOR</th><th>GOAL</th><th>STATE</th></tr>
+      ${tasks.map(t=>{
+        const st=({done:"ok",failed:"bad",skipped:"idle",running:"live",pending:"idle"})[t.status]||"idle";
+        const caps=[t.needs_exec?(t.can_exec?"需自验证·可执行":"需自验证·不可执行"):"",
+                    t.needs_write?(t.can_write?"需写文件·可写":"需写文件·不可写"):""].filter(Boolean).join(" · ");
+        const vf=(t.verify||[]).map(v=>"复核 exit="+v.exit).join(" · ");
+        return `<tr><td>${esc(t.id)}</td><td>${esc(t.role)}</td><td>${esc(t.harness||"-")}</td>
+          <td class="g">${esc(t.prompt)}<small>${esc([caps,vf].filter(Boolean).join(" · "))}</small></td>
+          <td><span class="st ${st}">${ST[t.status]||esc(t.status)}</span></td></tr>`;}).join("")||'<tr><td colspan="5" class="mut">暂无子任务</td></tr>'}
+    </table></div></section>`;
+
+  const feed=`<section class="p">
+    <div class="hd2"><span>AUDIT STREAM</span><span>${esc(a.harness||"-")}</span></div>
+    <div class="bd"><div class="feed">
+      ${ck.map((c,i)=>`<div class="ev ${c.status==="pass"?"pass":"bad"}"><span class="t">${String(i+1).padStart(2,"0")}</span>
+        <span class="d">${esc(c.item)}<em>${esc(c.evidence||"（无证据）")}</em></span></div>`).join("")}
+      ${fd.map(f=>`<div class="ev bad"><span class="t">!</span><span class="d">[${esc(f.severity)}] ${esc(f.problem)}<em>修法：${esc(f.fix||"-")}</em></span></div>`).join("")}
+      ${(!ck.length&&!fd.length)?'<div class="mut">还没有审计结果</div>':""}
+    </div></div></section>`;
+
+  const roles=d.cost_by_role||{},cmax=Math.max(...Object.values(roles),0.000001);
+  const costs=`<section class="p span3">
+    <div class="hd2"><span>COST BY ROLE</span><span>合计 ${money(d.cost||0)}</span></div>
+    <div class="bd"><div class="bars">
+      ${Object.entries(roles).sort((x,y)=>y[1]-x[1]).map(([k,v])=>`<div class="bb"><i style="height:${Math.max(v/cmax*100,4)}%"></i><b>${money(v)}</b><span>${esc(k)}</span></div>`).join("")||'<span class="mut">暂无成本数据</span>'}
+    </div></div></section>`;
+
+  const deliv=`<section class="p span3">
+    <div class="hd2"><span>DELIVERABLE</span><span>${esc(d.deliverable_path||"-")}</span></div>
+    <div class="bd">
+      ${acc.length?`<div class="mut">验收项 ${acc.length} 条 · 审计覆盖 ${ck.length} 条</div>`:""}
+      ${d.deliverable_path?`<button class="ghost" data-act="deliv" data-arg="${esc(r.id)}">读取交付物</button><div id="deliv-${esc(r.id)}"></div>`:'<span class="mut">尚未生成交付物</span>'}
+      ${d.final?`<details style="margin-top:8px"><summary>最终交付正文</summary><pre>${esc(d.final)}</pre></details>`:""}
+    </div></section>`;
+
+  return `<div class="card">${head}<div class="mission">${radar}${board}${feed}${costs}${deliv}</div></div>`;
+}
+
+function propCard(p){
+  return `<div class="card"><div class="row" style="margin:0"><b style="flex:3;word-break:break-all">${esc(p.key)}</b><span class="mut" style="text-align:right">置信度 ${esc(p.confidence)}</span></div>
+    <div style="margin:6px 0">${esc(p.text)}</div>
+    <div><span class="chip">${esc(p.source)}</span>${(p.tags||[]).map(t=>`<span class="chip">#${esc(t)}</span>`).join("")}<span class="mut">${ago(p.created)}</span></div>
+    <div class="row"><button data-act="approve" data-arg="${esc(p.name)}">通过</button><button class="ghost" data-act="reject" data-arg="${esc(p.name)}">拒绝</button></div></div>`;
+}
+
+function usageView(u){
+  const b=u.budget||{},warn=b.warn_ratio||.8,t=u.today["*"]||{},m=u.this_month["*"]||{};
+  const bar=(used,lim)=>{if(!lim)return"";const r=Math.min((used||0)/lim,1);return `<div class="bar ${r>=1?"x":r>=warn?"w":""}"><i style="width:${r*100}%"></i></div>`};
+  const rows=Object.entries(u.today).filter(([k])=>k!=="*").sort((a,b)=>(b[1].cost||0)-(a[1].cost||0))
+    .map(([k,r])=>`<tr><td>${esc(k)}</td><td>${r.calls||0}</td><td>${num((r.input||0)+(r.cached||0))}</td><td>${num(r.output)}</td><td>${money(r.cost)}${r.estimated_calls?" *":""}</td></tr>`).join("");
+  const mx=Math.max(...u.series.map(s=>s.cost),0.0001);
+  const spark=u.series.map(s=>`<i title="${esc(s.day)} ${money(s.cost)} · ${s.calls} 次" style="height:${Math.max(s.cost/mx*100,3)}%"></i>`).join("");
+  const purpose=Object.entries(u.by_purpose||{}).sort((a,b)=>b[1].cost-a[1].cost).map(([k,v])=>`<tr><td>${esc(PURPOSE[k]||k)}</td><td>${v.calls}</td><td>${money(v.cost)}</td></tr>`).join("");
+  return `<div class="card"><div class="hd2"><span>TODAY</span><span>预算 ${b.daily?"¥"+b.daily:"无上限"}</span></div><div class="bd kpi"><div><span class="mut">今日</span><b>${money(t.cost||0)}</b><span class="mut">上限 ${b.daily?"¥"+b.daily:"无"}</span>${bar(t.cost,b.daily)}</div>
+    <div><span class="mut">本月</span><b>${money(m.cost||0)}</b><span class="mut">上限 ${b.monthly?"¥"+b.monthly:"无"}</span>${bar(m.cost,b.monthly)}</div></div>
+  <div class="card"><div class="hd2"><span>EXECUTORS · TODAY</span><span>按花费排序</span></div><div class="bd"><b style="display:none">今日各执行器</b>${rows?`<table><tr><th>执行器</th><th>调用</th><th>输入</th><th>输出</th><th>费用</th></tr>${rows}</table><div class="mut" style="margin-top:6px">* 含按字符估算的 token</div>`:'<div class="empty">今天还没有调用</div>'}</div>
+  <div class="card"><b>近 14 天</b><div class="spark">${spark}</div><div class="mut" style="display:flex;justify-content:space-between"><span>${esc(u.series[0]?.day.slice(5))}</span><span>${esc(u.series[u.series.length-1]?.day.slice(5))}</span></div></div>
+  <div class="card"><b>本月按用途</b>${purpose?`<table><tr><th>用途</th><th>调用</th><th>费用</th></tr>${purpose}</table>`:'<div class="empty">暂无</div>'}</div>
+  <div class="mut" style="text-align:center">超限策略：${b.on_exceed==="warn"?"只提醒":"拒绝执行"} · 用到 ${Math.round(warn*100)}% 时提醒</div>`;
+}
+
+function statusView(s){
+  if(!s)return'<div class="empty">加载中…</div>';
+  const led=(h)=>`<div class="led ${h.healthy===false?"idle":""}"><i></i><b>${esc(h.name)}</b><span>${h.running||0}/${h.max_concurrency||1}</span></div>`;
+  const rows=s.harnesses.map(h=>`<div class="card">
+    <div class="runhd">
+      <span class="dot ${h.healthy?"on":h.healthy===false?"off":""}"></span>
+      <b>${esc(h.name)}</b>
+      <span class="chip">${esc(h.type)}</span>
+      <span class="chip">${BILL[h.billing]||esc(h.billing)}</span>
+      ${h.name===s.default?'<span class="chip st-done">默认</span>':""}
+      ${h.healthy===false?'<span class="chip st-failed">未找到命令</span>':""}
+      <span class="spacer"></span><span class="mut">${h.running||0} / ${h.max_concurrency||1}</span>
+    </div>
+    <div class="mut">${(h.tags||[]).map(esc).join(" · ")||"—"}</div></div>`).join("");
+  return `<div class="card">
+    <div class="hd2"><span>SYSTEM</span><span>UPTIME ${dur(s.uptime)}</span></div>
+    <div class="bd" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">
+      <div class="kv2" style="grid-template-columns:auto 1fr"><span class="k">进行中</span><span class="v">${s.active}</span>
+        <span class="k">排队</span><span class="v">${s.queue}</span></div>
+      <div class="kv2" style="grid-template-columns:auto 1fr"><span class="k">执行器</span><span class="v">${s.harnesses.filter(h=>h.healthy!==false).length}/${s.harnesses.length}</span>
+        <span class="k">默认</span><span class="v">${esc(s.default||"-")}</span></div>
+      <div class="kv2" style="grid-template-columns:auto 1fr"><span class="k">今日</span><span class="v">${money(s.today_cost||0)}</span>
+        <span class="k">待审</span><span class="v">${s.pending_proposals??0}</span></div>
+    </div>
+  </div>
+  <div class="ledrow">${s.harnesses.map(led).join("")||'<div class="mut">没有启用的 harness</div>'}</div>
+  ${rows||'<div class="empty">没有启用的 harness</div>'}
+  <div class="card"><div class="mut">${S.demo?"演示模式：没有连接到真实服务":S.token?"已用 token 登录":"本机访问，未启用 token"}</div>${S.token&&!S.demo?'<div class="row"><button class="ghost" data-act="logout">退出登录</button></div>':""}</div>`;
+}
+
+/* ---------- 交互 ---------- */
+const ACTIONS={
+  async approve(name,btn){btn.disabled=true;try{const r=await api(`/api/proposals/${encodeURIComponent(name)}/approve`,{method:"POST",body:{}});toast("已合并到 "+r.merged_into)}catch(e){toast("操作失败："+e.message);btn.disabled=false}tick()},
+  async reject(name,btn){const reason=window.prompt("拒绝原因（可选）","");if(reason===null)return;btn.disabled=true;try{await api(`/api/proposals/${encodeURIComponent(name)}/reject`,{method:"POST",body:{reason}});toast("已拒绝")}catch(e){toast("操作失败："+e.message);btn.disabled=false}tick()},
+  async deliv(id,btn){const box=document.getElementById("deliv-"+id);if(!box)return;btn.disabled=true;
+    try{const d=await api(`/api/team/${encodeURIComponent(id)}/deliverable`);
+      const files=(d.files||[]).map(f=>`<span class="chip">${esc(f)}</span>`).join("");
+      const texts=Object.entries(d.texts||{}).map(([k,v])=>`<details><summary>${esc(k)}</summary><pre>${esc(v)}</pre></details>`).join("");
+      box.innerHTML=`<div style="margin-top:6px">${files}</div>${texts||'<div class="mut">没有可预览的正文</div>'}`;
+    }catch(e){box.innerHTML=`<div class="mut">读取失败：${esc(String(e.message||e))}</div>`}
+    finally{btn.disabled=false}},
+  logout(){store.local.del("ac_token");reload()}
+};
+document.addEventListener("click",async e=>{
+  const nb=e.target.closest("nav button");if(nb)return go(nb.dataset.tab);
+  const tg=e.target.closest("[data-toggle]");if(tg){const id=tg.dataset.toggle;S.open.has(id)?S.open.delete(id):S.open.add(id);try{await VIEWS[S.tab].refresh()}catch(err){}return}
+  const a=e.target.closest("[data-act]");if(a&&ACTIONS[a.dataset.act])return ACTIONS[a.dataset.act](a.dataset.arg,a);
+});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)tick()});
+
+/* ---------- 演示数据（连不上服务时使用） ---------- */
+const DEMO=(()=>{
+  const local=ms=>new Date(ms-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,19);
+  const ago_=min=>local(Date.now()-min*6e4);
+  const H=[{name:"codex_acp",type:"acp",tags:["code","refactor","test","bug"],healthy:true,running:1,max_concurrency:1,billing:"subscription"},
+    {name:"deepseek",type:"http_openai",tags:["batch","summarize","translate"],healthy:true,running:0,max_concurrency:4,billing:"token"},
+    {name:"hermes",type:"acp",tags:["research","memory","skills"],healthy:true,running:0,max_concurrency:2,billing:"none"},
+    {name:"workbuddy",type:"cli",tags:["office","doc","ppt"],healthy:false,running:0,max_concurrency:1,billing:"subscription"}];
+  const tasks=[
+    {id:"a1b2c3d4",prompt:"给 project-x 的 utils.py 补单元测试",status:"running",harness:"codex_acp",project:"project-x",source:"api",created:ago_(2),seconds:null,cost:null,preview:""},
+    {id:"e5f6a7b8",prompt:"把这周的会议纪要整理成周报",status:"done",harness:"deepseek",source:"api",created:ago_(35),seconds:12.4,cost:0.0132,preview:"本周进展：1. ACP 适配器完成…",output:"# 周报\n\n本周进展：\n1. ACP 适配器完成，权限白名单测试通过\n2. 任务拆解上线\n\n下周计划：接入 Hermes"},
+    {id:"c9d0e1f2",prompt:"生成季度汇报 PPT",status:"failed",harness:"workbuddy",source:"api",created:ago_(90),seconds:3.1,cost:0,error:"FileNotFoundError: 找不到 codebuddy 命令",preview:""}];
+  const plans=[{id:"p1",goal:"调研 ACP 协议，写个 demo，再出对比报告",state:"running",created:ago_(10),error:null,cost:0.021,final:"",subtasks:[
+    {id:"t1",prompt:"调研 ACP 协议要点",harness:"deepseek",deps:[],status:"done",output:"ACP 基于 JSON-RPC 2.0，通过 stdio 通信…"},
+    {id:"t2",prompt:"写 ACP demo 代码",harness:"codex_acp",deps:["t1"],status:"running",output:""},
+    {id:"t3",prompt:"整理支持 ACP 的客户端",harness:"hermes",deps:[],status:"done",output:"Zed、VS Code ACP Client、OpenClaw…"},
+    {id:"t4",prompt:"写对比报告",harness:"deepseek",deps:["t2","t3"],status:"pending",output:""}]}];
+  let props=[{name:"2026-11-24-project-x-test-cmd-a1b2c3d4",key:"project-x-test-cmd",source:"codex_acp",confidence:0.9,created:ago_(5),tags:["project-x","test"],text:"project-x 的测试命令是 pytest -q -n auto"},
+    {name:"2026-11-24-report-style-e5f6a7b8",key:"report-style",source:"deepseek",confidence:0.7,created:ago_(30),tags:["global","writing"],text:"周报偏好：先结论后细节，不超过一页"}];
+  const series=Array.from({length:14},(_,i)=>({day:local(Date.now()-(13-i)*864e5).slice(0,10),cost:+(1+((i*37)%17)/5+(i>9?1.5:0)).toFixed(4),calls:10+(i*13)%30}));
+  const ok=v=>Promise.resolve(JSON.parse(JSON.stringify(v)));
+  return{handle(method,path,body){
+    const p=path.split("?")[0];
+    if(p==="/api/status")return ok({uptime:5432,queue:0,active:tasks.filter(t=>t.status==="queued"||t.status==="running").length,harnesses:H,default:"deepseek",currency:"CNY",today_cost:3.42,today_calls:27,month_cost:86.5,budget:{daily:20,monthly:300},pending_proposals:props.length});
+    if(p==="/api/tasks"&&method==="POST"){const t={id:Math.random().toString(16).slice(2,10),prompt:body.prompt,status:"running",harness:body.harness||"deepseek",project:body.project,source:"api",created:local(Date.now()),seconds:null,cost:null,preview:""};
+      tasks.unshift(t);setTimeout(()=>{t.status="done";t.seconds=4.2;t.cost=0.0041;t.output="（演示）已完成："+t.prompt;t.preview=t.output},4000);return ok({id:t.id})}
+    if(p==="/api/tasks")return ok(tasks.map(({output,...t})=>t));
+    if(p.startsWith("/api/tasks/")){const t=tasks.find(x=>x.id===decodeURIComponent(p.split("/").pop()));return t?ok({...t,output:t.output||"",usage:null}):Promise.reject(new Error("任务不存在"))}
+    if(p==="/api/plans"&&method==="POST")return ok({id:"p1"});
+    if(p==="/api/plans")return ok(plans);
+    if(p==="/api/proposals")return ok(props);
+    const m=p.match(/^\/api\/proposals\/(.+)\/(approve|reject)$/);
+    if(m){const n=decodeURIComponent(m[1]),it=props.find(x=>x.name===n);props=props.filter(x=>x.name!==n);return ok(m[2]==="approve"?{merged_into:"shared/facts/"+(it?it.key:"?")+".md"}:{ok:true})}
+    if(p==="/api/usage")return ok({currency:"CNY",today:{"*":{cost:3.42,calls:27,input:412000,cached:186000,output:98000},deepseek:{cost:3.42,calls:15,input:400000,cached:186000,output:90000},codex_acp:{cost:0,calls:9,input:12000,cached:0,output:8000,estimated_calls:9},hermes:{cost:0,calls:3,input:0,cached:0,output:0,estimated_calls:3}},
+      this_month:{"*":{cost:86.5,calls:640}},by_purpose:{task:{cost:72.1,calls:520},route:{cost:2.3,calls:60},plan:{cost:7.4,calls:30},merge:{cost:4.7,calls:30}},series,budget:{daily:20,monthly:300,warn_ratio:0.8,on_exceed:"block"},per_harness_budget:{}});
+    if(p==="/api/team"&&method==="POST")return ok({id:"tm-demo"});
+    if(p==="/api/team")return ok([]);
+    return Promise.reject(new Error("演示模式不支持 "+p));
+  }};
+})();
+
+/* ---------- 启动 ---------- */
+(async function boot(){try{
+  let h="";try{h=decodeURIComponent(location.hash.slice(1))}catch(e){}
+  if(h.startsWith("t=")){S.token=h.slice(2);store.local.set("ac_token",S.token);setHash(location.pathname+"#tasks")}
+  else if(TABS.some(t=>t[0]===h))S.tab=h;
+  try{S.status=await api("/api/status")}
+  catch(e){
+    if(e instanceof AuthError)return showLogin();
+    S.demo=true;S.status=await DEMO.handle("GET","/api/status");
+    const b=$("#banner");b.hidden=false;b.textContent="没有连接到 Agent Core 服务，当前显示的是演示数据";
+  }
+  renderNav();header(true);mount();tick();
+  connectEvents();                  // SSE 实时推送；失败则保留 3s 轮询
+  S.timer=setInterval(tick,S.es?15000:3000);
+}catch(e){console.error(e);$("#view").innerHTML=`<div class="card st-failed">页面启动失败：${esc(e&&e.message||e)}</div>`}})();
+</script>
+<style>
+/* ===== V5 团队页：任务控制布局 ===== */
+.mission{display:grid;grid-template-columns:290px 1fr 330px;gap:10px;margin-top:10px}
+.mission .p{border:1px solid var(--line);background:rgba(67,255,158,.02);position:relative;min-width:0}
+.mission .p::before,.mission .p::after{content:"";position:absolute;width:9px;height:9px;border:1px solid rgba(67,255,158,.4);pointer-events:none}
+.mission .p::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+.mission .p::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+.mission .span3{grid-column:1/-1}
+.hd2{display:flex;justify-content:space-between;align-items:center;padding:6px 9px;
+  border-bottom:1px solid var(--line);color:var(--mut);font-size:9.5px;letter-spacing:.2em;
+  background:rgba(67,255,158,.03);text-transform:uppercase}
+.mission .bd{padding:10px}
+
+.radar{position:relative;width:100%;aspect-ratio:1;border-radius:50%;border:1px solid var(--line);
+  background:repeating-radial-gradient(circle at center,transparent 0 24%,rgba(67,255,158,.10) 24% calc(24% + 1px)),
+             radial-gradient(circle at center,rgba(67,255,158,.06),transparent 70%);
+  margin-bottom:10px;overflow:hidden}
+.radar::before{content:"";position:absolute;inset:0;border-radius:50%;
+  background:conic-gradient(from 0deg,rgba(67,255,158,.5),transparent 22%,transparent 100%);
+  animation:sweep 4s linear infinite}
+@keyframes sweep{to{transform:rotate(360deg)}}
+.rdot{position:absolute;width:5px;height:5px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.rc{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.rc b{font-size:22px;color:#eafff5;font-variant-numeric:tabular-nums}
+.rc span{font-size:9px;letter-spacing:.22em;color:var(--mut);margin-top:2px}
+.kv2{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;font-size:10.5px}
+.kv2 .k{color:var(--mut);letter-spacing:.1em}
+.kv2 .v{color:#dff7ee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kv2 .v.ok{color:var(--ok)} .kv2 .v.bad{color:var(--bad)}
+
+table.mb{font-size:11px}
+table.mb th{text-align:left;padding:4px 6px;font-size:9px}
+table.mb td{text-align:left;padding:6px;vertical-align:top;white-space:normal}
+table.mb td.g{color:#eafff5}
+table.mb td.g small{display:block;color:var(--mut);font-size:9.5px;margin-top:2px}
+.st{font-size:9px;letter-spacing:.12em;padding:2px 5px;border:1px solid var(--line);white-space:nowrap}
+.st.ok{color:var(--ok);border-color:rgba(67,255,158,.4)}
+.st.bad{color:var(--bad);border-color:rgba(255,77,77,.4)}
+.st.live{color:var(--warn);border-color:rgba(255,200,87,.4)}
+.st.idle{color:var(--mut)}
+
+.feed{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow:auto}
+.feed::-webkit-scrollbar{width:4px}
+.feed::-webkit-scrollbar-thumb{background:rgba(67,255,158,.3)}
+.ev{display:grid;grid-template-columns:22px 1fr;gap:7px;padding:5px 7px;border-left:2px solid var(--line);
+  background:rgba(67,255,158,.03)}
+.ev.pass{border-left-color:var(--ok)} .ev.bad{border-left-color:var(--bad)}
+.ev .t{color:var(--mut);font-size:9px;letter-spacing:.08em}
+.ev .d{color:#dff7ee;font-size:10.5px;line-height:1.45}
+.ev .d em{display:block;color:var(--mut);font-style:normal;font-size:9.5px;margin-top:2px}
+
+.bars{display:flex;align-items:flex-end;gap:10px;height:96px}
+.bars .bb{flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;text-align:center}
+.bars .bb i{display:block;background:linear-gradient(180deg,var(--ok),rgba(67,255,158,.2));min-height:3px}
+.bars .bb b{font-size:10.5px;color:#eafff5;margin-top:4px;font-variant-numeric:tabular-nums}
+.bars .bb span{font-size:9px;color:var(--mut);letter-spacing:.1em}
+@media(max-width:1100px){.mission{grid-template-columns:1fr}.mission .p{grid-column:1/-1}}
+
+/* ===== 底部导航：桌面居中成组，不再整条拉伸 ===== */
+nav{display:flex;justify-content:center;align-items:stretch;gap:0;
+    padding:0 10px env(safe-area-inset-bottom);background:rgba(5,8,6,.96)}
+nav button{flex:0 0 auto;min-width:104px;padding:7px 16px 9px;gap:3px;
+           border-left:1px solid rgba(22,48,42,.9);position:relative}
+nav button:first-child{border-left:0}
+nav button.on{background:rgba(67,255,158,.06);box-shadow:inset 0 2px 0 var(--acc)}
+nav button.on::after{content:"";position:absolute;left:0;right:0;top:0;height:2px;
+                     background:linear-gradient(90deg,transparent,var(--acc),transparent)}
+nav .ic{font-size:15px}
+@media(max-width:760px){
+  nav{padding:0}
+  nav button{flex:1 1 0;min-width:0;padding:7px 2px 9px;border-left:0}
+  nav button+button{border-left:1px solid rgba(22,48,42,.55)}
+}
+</style>
+</body>
+</html>

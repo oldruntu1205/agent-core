@@ -1,0 +1,660 @@
+"""Web 控制台：REST API + 单页前端（web/index.html）
+
+  python main.py serve        启动；手机访问需把 console.host 设为 0.0.0.0 并配置 token
+"""
+import asyncio, hmac, json, logging, os, re, socket, time
+from datetime import datetime
+from pathlib import Path
+from core.models import Task
+from core.planner import Planner
+
+log = logging.getLogger("console")
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+NAME_RE = re.compile(r"[\w\u4e00-\u9fff-]{1,160}")       # 不含 . 和 /，杜绝路径穿越
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+class APIError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status, self.msg = status, msg
+
+
+def _clip(s, n):
+    s = s or ""
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class ConsoleAPI:
+    """与 Web 框架无关的业务层，便于测试"""
+
+    def __init__(self, orch, planner: Planner | None = None, cfg: dict | None = None):
+        self.o = orch
+        self.cfg = cfg or {}
+        self.planner = planner or Planner(orch)
+        self.plans: dict[str, dict] = {}
+        self.teams: dict[str, dict] = {}
+        self._sse: set = set()          # 每个 SSE 连接一个队列
+        self._sse_task = None
+        self._sse_last = ""
+        self.load_teams()            # 恢复最近的历史团队记录
+        self._bg: set = set()
+        self._started = time.time()
+        self._pending_cache = (0.0, 0)
+        self._mem_lock = asyncio.Lock()
+
+    def _spawn(self, coro):
+        t = asyncio.create_task(coro)
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+        return t
+
+    # ---------------- 状态 ----------------
+    async def _pending_count(self) -> int:
+        ts, n = self._pending_cache
+        if time.time() - ts < 15:
+            return n
+        n = 0
+        for rel in await self.o.vault.list_notes("proposals"):
+            meta, _ = await self.o.vault.read_note(rel)
+            if meta and meta.get("status") == "pending":
+                n += 1
+        self._pending_cache = (time.time(), n)
+        return n
+
+    async def status(self) -> dict:
+        u = self.o.usage
+        now = u.now()
+        day = u.totals.get(("*", now.strftime("%Y-%m-%d")), {})
+        mon = u.totals.get(("*", now.strftime("%Y-%m")), {})
+        hs = []
+        for n, a in self.o.adapters.items():
+            c = a.cfg
+            pricing = c.get("pricing") or {}
+            hs.append({"name": n, "type": c.get("type"), "tags": list(a.tags),
+                       "healthy": self.o.health.get(n), "running": self.o.running.get(n, 0),
+                       "max_concurrency": c.get("max_concurrency", 2),
+                       "billing": pricing.get("billing") or ("token" if pricing else "none")})
+        return {"uptime": int(time.time() - self._started), "queue": self.o.queue.qsize(),
+                "active": sum(1 for j in self.o.jobs.values() if j["status"] in ("queued", "running")),
+                "harnesses": hs, "default": self.o.router.cfg.get("default"), "currency": u.currency,
+                "today_cost": round(day.get("cost", 0.0), 4), "today_calls": int(day.get("calls", 0)),
+                "month_cost": round(mon.get("cost", 0.0), 4),
+                "budget": {"daily": u.budget.get("daily"), "monthly": u.budget.get("monthly")},
+                "pending_proposals": await self._pending_count(),
+                "backup": getattr(self, "_backup_last", None)}
+
+    # ---------------- 任务 ----------------
+    @staticmethod
+    def _job_view(j: dict, full: bool = False) -> dict:
+        r = j.get("result")
+        err = (r.error if r and r.error else None) or j.get("error")
+        v = {"id": j["id"], "prompt": j["prompt"] if full else _clip(j["prompt"], 200),
+             "status": j["status"], "harness": j.get("harness"), "requested": j.get("requested"),
+             "project": j.get("project"), "source": j.get("source"), "created": j.get("created"),
+             "finished": j.get("finished"), "seconds": round(r.seconds, 1) if r else None,
+             "cost": r.cost if r else None, "error": err if full else (_clip(err, 200) if err else None)}
+        if full:
+            v["output"] = r.output if r else ""
+            v["usage"] = r.usage if r else None
+        else:
+            v["preview"] = _clip(r.output, 240) if r else ""
+        return v
+
+    def list_tasks(self, limit: int = 50) -> list[dict]:
+        jobs = sorted(self.o.jobs.values(), key=lambda j: j["created"], reverse=True)
+        return [self._job_view(j) for j in jobs[:max(1, min(int(limit), 200))]]
+
+    def get_task(self, tid: str) -> dict:
+        j = self.o.jobs.get(tid)
+        if not j:
+            raise APIError(404, "任务不存在")
+        return self._job_view(j, full=True)
+
+    def _parse(self, body) -> tuple:
+        if not isinstance(body, dict):
+            raise APIError(400, "请求体必须是 JSON 对象")
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            raise APIError(400, "prompt 不能为空")
+        if len(prompt) > 20000:
+            raise APIError(400, "prompt 过长（上限 20000 字）")
+        h = body.get("harness") or None
+        if h and h not in self.o.adapters:
+            raise APIError(400, f"未知或未启用的 harness: {h}")
+        project = str(body.get("project") or "").strip() or None
+        if project and not NAME_RE.fullmatch(project):
+            raise APIError(400, "project 只能包含字母、数字、中文、下划线和连字符")
+        tags = body.get("tags") or []
+        if isinstance(tags, str):
+            tags = [t for t in re.split(r"[,，\s]+", tags) if t]
+        return prompt, h, project, [str(t)[:40] for t in tags][:10]
+
+    async def submit_task(self, body) -> dict:
+        prompt, h, project, tags = self._parse(body)
+        tid = await self.o.submit(Task(prompt=prompt, harness=h, project=project, tags=tags))
+        return {"id": tid}
+
+    # ---------------- 拆解计划 ----------------
+    async def submit_plan(self, body) -> dict:
+        prompt = self._parse(body)[0]
+        pid = Task(prompt="").id
+        entry = {"id": pid, "goal": prompt, "state": "planning", "plan": None, "error": None,
+                 "created": datetime.now().isoformat(timespec="seconds")}
+        self.plans[pid] = entry
+        self._spawn(self._run_plan(entry))          # 规划本身也要调 LLM，放后台，接口立即返回
+        return {"id": pid}
+
+    async def _run_plan(self, e: dict):
+        try:
+            plan = await self.planner.make_plan(e["goal"])
+            plan.id = e["id"]
+            e["plan"], e["state"] = plan, "running"
+            await self.planner.run(e["goal"], plan)
+            ok = bool(plan.final and plan.final.ok)
+            e["state"] = "done" if ok else "failed"
+            if not ok:
+                e["error"] = plan.final.error if plan.final else "没有生成最终结果"
+        except Exception as ex:
+            log.exception(f"[plan {e['id']}] 失败")
+            e["state"], e["error"] = "failed", f"{type(ex).__name__}: {ex}"
+
+    def _plan_view(self, e: dict) -> dict:
+        p, subs, cost = e["plan"], [], 0.0
+        if p:
+            for s in p.subtasks.values():
+                r = s.result
+                cost += r.cost if r else 0.0
+                subs.append({"id": s.id, "prompt": _clip(s.prompt, 300), "harness": s.harness,
+                             "deps": s.deps, "status": s.status, "output": _clip(r.output, 1500) if r else "",
+                             "error": r.error if r and r.error else None})
+            if p.final:
+                cost += p.final.cost
+        f = p.final if p else None
+        return {"id": e["id"], "goal": _clip(e["goal"], 300), "state": e["state"], "created": e["created"],
+                "error": e["error"], "subtasks": subs, "final": _clip(f.output, 8000) if f and f.ok else "",
+                "cost": round(cost, 4)}
+
+    def list_plans(self, limit: int = 30) -> list[dict]:
+        es = sorted(self.plans.values(), key=lambda e: e["created"], reverse=True)
+        return [self._plan_view(e) for e in es[:max(1, min(int(limit), 100))]]
+
+    def get_plan(self, pid: str) -> dict:
+        if pid not in self.plans:
+            raise APIError(404, "计划不存在")
+        return self._plan_view(self.plans[pid])
+
+    # ---------------- 记忆审核 ----------------
+    async def proposals(self) -> list[dict]:
+        out = []
+        for rel in await self.o.vault.list_notes("proposals"):
+            meta, body = await self.o.vault.read_note(rel)
+            if meta and meta.get("type") == "proposal" and meta.get("status") == "pending":
+                out.append({"name": Path(rel).stem, "key": meta.get("key"), "source": meta.get("source"),
+                            "confidence": meta.get("confidence"), "created": str(meta.get("created", "")),
+                            "tags": meta.get("tags") or [], "text": body.strip()})
+        return sorted(out, key=lambda x: x["created"], reverse=True)
+
+    @staticmethod
+    def _prop_rel(name: str) -> str:
+        if not NAME_RE.fullmatch(name or ""):
+            raise APIError(400, "提议名称不合法")
+        return f"proposals/{name}.md"
+
+    async def approve(self, name: str) -> dict:
+        rel = self._prop_rel(name)
+        async with self._mem_lock:
+            try:
+                fact = await self.o.vault.approve(rel, reviewer="human")
+            except ValueError as e:
+                raise APIError(409, str(e))
+        self._pending_cache = (0.0, 0)
+        return {"merged_into": fact}
+
+    async def reject(self, name: str, body=None) -> dict:
+        rel = self._prop_rel(name)
+        reason = str((body or {}).get("reason") or "")[:500]
+        async with self._mem_lock:
+            try:
+                await self.o.vault.reject(rel, reason)
+            except ValueError as e:
+                raise APIError(409, str(e))
+        self._pending_cache = (0.0, 0)
+        return {"ok": True}
+
+    # ---------------- 团队模式 ----------------
+    async def submit_team(self, body) -> dict:
+        prompt = self._parse(body)[0]
+        tid = Task(prompt="").id
+        entry = {"id": tid, "goal": prompt, "state": "planning", "run": None,
+                 "error": None, "created": datetime.now().isoformat(timespec="seconds")}
+        self.teams[tid] = entry
+        self._spawn(self._run_team(entry))       # 规划也要调模型，后台跑，接口立即返回
+        return {"id": tid}
+
+    async def _run_team(self, e: dict):
+        from core.team import TeamRunner
+        try:
+            runner = TeamRunner(self.o, self.cfg.get("team") or {})
+            e["state"] = "running"
+
+            def _attach(r):                 # 运行中就把对象挂上，前端才能看到实时子任务状态
+                e["run"] = r
+                e["state"] = r.state
+
+            run = await runner.run(e["goal"], run_id=e["id"], on_start=_attach)
+            e["run"], e["state"] = run, run.state
+            self._persist_team(e)          # 落盘，重启后可查
+            self.schedule_backup()         # 异步备份到私有仓库
+        except Exception as ex:
+            log.exception(f"[team {e['id']}] 失败")
+            e["state"], e["error"] = "failed", f"{type(ex).__name__}: {ex}"
+
+    @staticmethod
+    def _team_view(e: dict, full: bool = False) -> dict:
+        if e.get("persisted"):                  # 重启后从磁盘恢复的记录
+            return dict(e["persisted"])
+        run, audit = e.get("run"), None
+        live_state = (run.state if run else None) or e["state"]
+        v = {"id": e["id"], "goal": _clip(e["goal"], 200), "state": live_state,
+             "created": e["created"], "error": e.get("error")}
+        if not run:
+            return v
+        a = run.audit or {}
+        audit = {"verdict": a.get("verdict"), "harness": a.get("harness"),
+                 "checklist": a.get("checklist") or [], "findings": a.get("findings") or []}
+        v.update({"cost": run.total_cost, "deliverable": run.deliverable,
+                  "deliverable_path": run.deliverable_path,
+                  "cost_by_harness": run.cost_by_harness(),
+                  "cost_by_role": run.cost_by_role(),
+                  "acceptance": run.acceptance, "audit": audit,
+                  "tasks": [{"id": t.id, "role": t.role, "harness": t.harness, "status": t.status,
+                             "rounds": t.rounds, "needs_exec": t.needs_exec, "can_exec": t.can_exec,
+                             "needs_write": t.needs_write, "can_write": t.can_write,
+                             "verify": [{"cmd": v.get("cmd"), "exit": v.get("exit"),
+                                         "ok": v.get("ok")} for v in (t.verify or [])],
+                             "prompt": _clip(t.prompt, 160)} for t in run.tasks.values()]})
+        v["final"] = _clip(run.final, 8000) if full else _clip(run.final, 300)
+        if full:
+            for d, t in zip(v["tasks"], run.tasks.values()):
+                d["output"] = _clip(t.result.output, 2000) if t.result else ""
+        return v
+
+    def list_teams(self, limit: int = 30) -> list[dict]:
+        es = sorted(self.teams.values(), key=lambda x: x["created"], reverse=True)
+        return [self._team_view(e) for e in es[:max(1, min(int(limit), 100))]]
+
+    def get_team(self, tid: str) -> dict:
+        if tid not in self.teams:
+            raise APIError(404, "团队任务不存在")
+        return self._team_view(self.teams[tid], full=True)
+
+    def get_team_deliverable(self, tid: str) -> dict:
+        """读交付物目录：列出文件 + 返回 deliverable.md / report.md 文本（有则给）"""
+        e = self.teams.get(tid)
+        if not e:
+            raise APIError(404, "团队任务不存在")
+        run = e.get("run")
+        path = (getattr(run, "deliverable_path", "") if run
+                else (e.get("persisted") or {}).get("deliverable_path") or "")
+        if not path or not os.path.isdir(path):
+            hint = "该任务还没有交付物目录"
+            try:                                    # 目录可能是被体积治理压缩或淘汰了
+                from core.archive import find_pack, load_manifest
+                pk = find_pack(self.cfg, tid)
+                st = (load_manifest(str(self._team_store_dir() / "archive")).get(tid) or {})
+                if pk:
+                    hint = (f"该交付物已归档压缩为 {pk['rel']}，"
+                            f"运行 python tools/archivectl.py --restore {tid} 解出即可查看")
+                elif st.get("status") == "evicted":
+                    hint = (f"该交付物已在归档治理中淘汰（记录保留），"
+                            f"原始载荷可从 deliverables 的 git 提交 archive/{st.get('tar') or tid} 恢复")
+            except Exception:
+                pass
+            raise APIError(404, hint)
+        files, texts = [], {}
+        for rel in ("deliverable.md", "report.md"):
+            p = os.path.join(path, rel)
+            if os.path.isfile(p):
+                files.append(rel)
+                with open(p, encoding="utf-8") as f:
+                    texts[rel] = f.read()[:20000]
+        tdir = os.path.join(path, "tasks")
+        if os.path.isdir(tdir):
+            files += [f"tasks/{n}" for n in sorted(os.listdir(tdir))]
+        return {"id": tid, "path": path, "files": files, "texts": texts}
+
+    # ---------------- 用量 ----------------
+    # ---------- 团队记录持久化 ----------
+    def _team_store_dir(self):
+        # cfg 可能是整份配置（含 team 段），也可能直接就是 team 段（测试）
+        tc = self.cfg.get("team") if isinstance(self.cfg.get("team"), dict) else self.cfg
+        d = (tc or {}).get("deliverables_dir") or "deliverables"
+        return Path(os.path.expanduser(str(d)))
+
+    def _persist_team(self, e: dict) -> None:
+        """把完成的团队运行写到 deliverables/<id>/team.json，重启后可查"""
+        try:
+            if not e.get("run"):
+                return
+            base = self._team_store_dir() / e["id"]
+            base.mkdir(parents=True, exist_ok=True)
+            data = self._team_view(e, full=True)
+            data.pop("persisted", None)
+            (base / "team.json").write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            log.warning("团队记录落盘失败 %s", e.get("id"), exc_info=True)
+
+    def load_teams(self, limit: int = 30) -> int:
+        """启动时把最近的团队记录读回内存（只读快照，不再有 run 对象）
+
+        三种落盘形态都扫，同 id **目录形态优先于旁挂**（避免重复/失真）：
+          deliverables/<id>/team.json                    工作区
+          deliverables/archive/<年>/<id>/team.json       归档未压缩
+          deliverables/archive/<年>/<id>.team.json       体积治理压缩后的旁挂记录
+        排序按记录里的 created（任务创建时间），不按文件 mtime —— 旁挂是后来生成的，
+        按 mtime 排会把老任务排成新任务。
+        """
+        base = self._team_store_dir()
+        if not base.is_dir():
+            return 0
+        ranked = []
+        for rank, group in ((0, base.glob("*/team.json")),
+                            (1, base.glob("archive/*/*/team.json")),
+                            (2, base.glob("archive/*/*.team.json"))):
+            for f in group:
+                try:
+                    v = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(v, dict):
+                    continue
+                tid = v.get("id") or (f.name[:-len(".team.json")]
+                                      if f.name.endswith(".team.json") else f.parent.name)
+                ranked.append((rank, f.stat().st_mtime, str(tid), v))
+        ranked.sort(key=lambda x: (x[0], -x[1]))
+        chosen: dict[str, dict] = {}
+        for _rank, _mtime, tid, v in ranked:
+            chosen.setdefault(tid, v)                   # 形态优先级高的先占位
+
+        states = self._archive_states(base)
+        rows = sorted(chosen.items(),
+                      key=lambda kv: str(kv[1].get("created") or ""), reverse=True)[:limit]
+        n = 0
+        for tid, v in rows:
+            if tid in self.teams:
+                continue
+            persisted = dict(v)
+            if states.get(tid):                          # packed / evicted：前端与接口要能看出状态
+                persisted["archive_state"] = states[tid]
+            self.teams[tid] = {"id": tid, "goal": v.get("goal") or "",
+                               "state": v.get("state") or "delivered",
+                               "created": v.get("created") or "", "error": v.get("error"),
+                               "run": None, "persisted": persisted}
+            n += 1
+        if n:
+            log.info("恢复了 %d 条历史团队记录", n)
+        return n
+
+    @staticmethod
+    def _archive_states(base) -> dict:
+        try:
+            from core.archive import load_manifest
+            m = load_manifest(str(base / "archive"))
+        except Exception:
+            return {}
+        return {rid: (e.get("status") or "") for rid, e in m.items() if e.get("status")}
+
+    # ---------- deliverables 自动备份 ----------
+    @staticmethod
+    def _load_backup_mod():
+        import importlib.util
+        if getattr(ConsoleAPI, "_backup_mod", None) is not None:
+            return ConsoleAPI._backup_mod
+        path = Path(__file__).resolve().parent.parent / "tools" / "backup_deliverables.py"
+        spec = importlib.util.spec_from_file_location("backup_deliverables", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ConsoleAPI._backup_mod = mod
+        return mod
+
+    def schedule_backup(self) -> None:
+        """团队跑完后异步备份，不阻塞交付；同一时刻只跑一个"""
+        bc = (self.cfg.get("team") or {}).get("backup") or {}
+        if not bc.get("enabled"):
+            return
+        if getattr(self, "_backup_running", False):
+            log.info("上一次备份还没结束，跳过本次")
+            return
+
+        async def _do():
+            self._backup_running = True
+            try:
+                mod = self._load_backup_mod()
+                code = await asyncio.to_thread(mod.backup, self.cfg)
+                self._backup_last = {"code": int(code), "at": _now_iso(),
+                                     "ok": int(code) == 0}
+                if int(code) == 2:
+                    log.warning("deliverables 备份被安全闸门拦下（exit=2）："
+                                "密钥命中或体积超限，先跑 python tools/archivectl.py --apply")
+                else:
+                    log.info("deliverables 备份结束（exit=%s）", code)
+            except Exception:
+                self._backup_last = {"code": 1, "at": _now_iso(), "ok": False}
+                log.warning("deliverables 备份失败", exc_info=True)
+            finally:
+                self._backup_running = False
+
+        asyncio.create_task(_do())
+
+    # ---------- SSE 实时推送 ----------
+    def _sse_snapshot(self) -> str:
+        items = self.list_teams(limit=30)
+        return json.dumps({"type": "team", "items": items}, ensure_ascii=False, default=str)
+
+    async def _sse_pump(self) -> None:
+        """每秒比对一次团队快照，变了就推给订阅者"""
+        while True:
+            try:
+                snap = self._sse_snapshot()
+                if snap != self._sse_last:
+                    self._sse_last = snap
+                    for q in list(self._sse):
+                        try:
+                            q.put_nowait(snap)
+                        except asyncio.QueueFull:
+                            pass
+            except Exception as e:
+                if not getattr(self, "_sse_err_logged", False):
+                    self._sse_err_logged = True
+                    log.warning("SSE 快照失败（只报一次）: %s: %s", type(e).__name__, e)
+            await asyncio.sleep(1)
+
+    def start_events(self) -> None:
+        if self._sse_task is None:
+            self._sse_task = asyncio.create_task(self._sse_pump())
+
+    async def sse_stream(self):
+        q: asyncio.Queue = asyncio.Queue(maxsize=8)
+        self._sse.add(q)
+        try:
+            yield "retry: 3000\n\n"
+            yield f"data: {self._sse_snapshot()}\n\n"
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {msg}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"      # 心跳，防代理断流
+        finally:
+            self._sse.discard(q)
+
+    def usage(self, period: str | None = None) -> dict:
+        u = self.o.usage
+        now = u.now()
+        day, month = now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")
+        if period and not re.fullmatch(r"\d{4}-\d{2}(-\d{2})?", period):
+            raise APIError(400, "period 格式应为 YYYY-MM 或 YYYY-MM-DD")
+        return {"currency": u.currency, "day": period or day, "month": month,
+                "today": u.summary(period or day), "this_month": u.summary(month),
+                "by_purpose": u.by_purpose(month),
+                "series": [{"day": d, "cost": c, "calls": n} for d, c, n in u.daily_series(14)],
+                "budget": {k: u.budget.get(k) for k in ("daily", "monthly", "warn_ratio", "on_exceed")},
+                "per_harness_budget": u.budget.get("per_harness") or {}}
+
+
+# ---------------- FastAPI 绑定 ----------------
+def check_token(header: str, token: str) -> bool:
+    if not token:
+        return True
+    got = header[7:].strip() if header.startswith("Bearer ") else header.strip()
+    return hmac.compare_digest(got.encode(), token.encode())
+
+
+def create_app(cfg: dict):
+    from contextlib import asynccontextmanager
+    from fastapi import Body, FastAPI, Request
+    from fastapi.responses import FileResponse, JSONResponse
+    from core.orchestrator import Orchestrator
+
+    token = (cfg.get("console") or {}).get("token") or ""
+    o = Orchestrator(cfg)
+    api = ConsoleAPI(o, cfg=cfg)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        await o.start()
+        api.start_events()          # 启动 SSE 推送泵
+        yield
+        await o.close()
+
+    app = FastAPI(title="Agent Core", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.api = api
+
+    @app.middleware("http")
+    async def auth(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            if request.url.path == "/api/events":
+                # EventSource 不能自定义请求头 → 这个只读流允许用 ?token=
+                got = request.query_params.get("token", "")
+                ok = check_token(f"Bearer {got}", token) if got else check_token(
+                    request.headers.get("authorization", ""), token)
+                if not ok:
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+            elif not check_token(request.headers.get("authorization", ""), token):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    @app.exception_handler(APIError)
+    async def api_error(request, exc: APIError):
+        return JSONResponse({"error": exc.msg}, status_code=exc.status)
+
+    @app.get("/api/status")
+    async def r_status():
+        return await api.status()
+
+    @app.get("/api/tasks")
+    async def r_tasks(limit: int = 50):
+        return api.list_tasks(limit)
+
+    @app.post("/api/tasks")
+    async def r_task_new(body: dict = Body(...)):
+        return await api.submit_task(body)
+
+    @app.get("/api/tasks/{tid}")
+    async def r_task(tid: str):
+        return api.get_task(tid)
+
+    @app.get("/api/plans")
+    async def r_plans(limit: int = 30):
+        return api.list_plans(limit)
+
+    @app.post("/api/plans")
+    async def r_plan_new(body: dict = Body(...)):
+        return await api.submit_plan(body)
+
+    @app.get("/api/plans/{pid}")
+    async def r_plan(pid: str):
+        return api.get_plan(pid)
+
+    @app.get("/api/proposals")
+    async def r_props():
+        return await api.proposals()
+
+    @app.post("/api/proposals/{name}/approve")
+    async def r_approve(name: str):
+        return await api.approve(name)
+
+    @app.post("/api/proposals/{name}/reject")
+    async def r_reject(name: str, body: dict | None = Body(default=None)):
+        return await api.reject(name, body)
+
+    @app.get("/api/usage")
+    async def r_usage(period: str | None = None):
+        return api.usage(period)
+
+    @app.get("/api/team")
+    async def r_teams(limit: int = 30):
+        return api.list_teams(limit)
+
+    @app.post("/api/team")
+    async def r_team_new(body: dict = Body(...)):
+        return await api.submit_team(body)
+
+    @app.get("/api/team/{tid}")
+    async def r_team(tid: str):
+        return api.get_team(tid)
+
+    @app.post("/api/backup")
+    async def r_backup():
+        mod = api._load_backup_mod()
+        code = await asyncio.to_thread(mod.backup, cfg)
+        return {"ok": code == 0, "exit": code}
+
+    @app.get("/api/events")
+    async def r_events():
+        from fastapi.responses import StreamingResponse
+        return StreamingResponse(api.sse_stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no",
+                                          "Connection": "keep-alive"})
+
+    @app.get("/api/team/{tid}/deliverable")
+    async def r_team_deliverable(tid: str):
+        return api.get_team_deliverable(tid)
+
+    @app.get("/")
+    async def index():
+        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+def lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))          # 不会真的发包，只为拿到本机出口 IP
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+def serve(cfg: dict):
+    import uvicorn
+    c = cfg.get("console") or {}
+    host, port, token = c.get("host", "127.0.0.1"), int(c.get("port", 8787)), c.get("token") or ""
+    if host not in LOOPBACK and len(token) < 16:
+        raise SystemExit("⛔ 控制台对局域网开放时必须设置 console.token（至少 16 位）\n"
+                         "   生成一个：python -c \"import secrets; print(secrets.token_urlsafe(24))\"")
+    app = create_app(cfg)
+    shown = lan_ip() if host in ("0.0.0.0", "::") else host
+    print(f"\n  控制台：http://{shown}:{port}/" + (f"#t={token}" if token else "") +
+          ("\n  （链接里带着 token，只在自己的设备上打开）" if token else "") + "\n")
+    uvicorn.run(app, host=host, port=port, log_level="warning")

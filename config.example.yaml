@@ -1,0 +1,305 @@
+# ============================================================
+# 配置模板（config.example.yaml）
+# ------------------------------------------------------------
+# 这是给**别人安装**用的模板，不含任何本机绝对路径与密钥。
+# 装机步骤：
+#   1. 复制本文件为 config.yaml
+#   2. python tools/doctor.py            # 体检：哪些执行器能用、登录态、能力
+#   3. python tools/doctor.py --write-config config.generated.yaml   # 生成能跑的配置
+#   4. 对照生成物把 team 段和各 harness 的 enabled 抄过来
+#   5. 密钥放 .env（例如 DEEPSEEK_API_KEY=...），config 里只写 ${VAR}
+#
+# 重要：config.yaml 属于「本机配置」，不要提交到仓库。
+# 最少可用集：1 个「能写文件」的执行器（office/code 岗）+ 1 个纯文本执行器（指挥官/审计）。
+# 命令优先写命令名（靠 PATH），确实不在 PATH 的才写绝对路径，并在注释里标注「本机专用」。
+# ============================================================
+
+# 每个 harness 一段配置；enabled=false 的不会被路由
+vault:
+  mode: fs                      # fs = 直接写文件；rest = Obsidian Local REST API
+  path: ~/Obsidian/MyVault
+  rest_url: http://127.0.0.1:27123
+  rest_token: ${OBSIDIAN_TOKEN}
+  context_budget: 6000         # 每次注入上下文的字数上限
+  facts_top_k: 8               # 每次最多注入几条 facts
+  auto_merge_confidence: 0.9   # ≥0.9 自动合并进 facts；低于 0.9 留人工审核（null=全部人工）
+  ephemeral_ttl_days: 7        # 运行记录型事实（"某次验收通过"等）自动过期天数；0=关闭
+  inject:                      # 注入敏感度：谁有资格看到什么
+    restricted_harnesses: [hermes]   # 会把上下文发给第三方模型（OpenRouter 免费档）
+    restricted_tags: [public]         # 受限执行器只能收到带 public 标签的事实
+    restricted_profile: false         # 不给受限执行器注入用户画像（shared/profile.md）
+  retrieval:
+    mode: keyword              # keyword = 仅关键词（默认，无依赖）；hybrid = 向量 + 关键词
+    # --- 以下仅 mode: hybrid 时生效 ---
+    embedding:
+      protocol: ollama         # ollama（原生 /api/embed）| openai（/embeddings，适用于各类兼容服务）
+      base_url: http://127.0.0.1:11434
+      model: bge-m3            # 先运行: ollama pull bge-m3（多语言，中文可用，约 1.2GB）
+      # api_key: ${EMBED_API_KEY}
+      # query_prefix: ""       # e5 等模型需要 "query: " / "passage: " 前缀
+      timeout: 20
+    min_similarity: 0.45       # 余弦相似度低于它视为不相关（换模型后需重新调，见 memctl search）
+    vector_weight: 0.7         # 混合得分里向量占的比例，其余给关键词
+    index_path: data/facts_index.json
+    failure_limit: 3           # 连续失败几次后暂停向量检索
+    cooldown: 300              # 暂停多久（秒），期间自动退回关键词
+
+harnesses:
+  codex:
+    type: cli
+    enabled: true
+    # 多行 prompt 必须走 stdin：实测 Windows 下拼进 argv 只到第一行（三行标记只回第一行）
+    cmd: ["codex", "exec", "--skip-git-repo-check", "-s", "danger-full-access", "-"]
+    prompt_via: stdin
+    # ⚠️ -s danger-full-access = 不给 codex 加沙箱。本机 Windows 沙箱不稳：workspace-write 下
+    #    写文件时好时坏，还报 helper_unknown_error: setup refresh had errors；只有 full-access 稳定。
+    #    想收紧就改回 -s workspace-write 并确保 workdir 是 git 仓库（实测那样能写，但偶发失败）
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 1         # 同一仓库只允许一个 codex 同时改
+    tags: [code, refactor, test, bug]
+    pricing: {billing: subscription}   # 订阅制：不计费，只统计调用和 token
+  codex_acp:
+    type: acp                  # 走 ACP：会话、流式、权限请求都可控
+    enabled: false             # 启用后建议把上面 cli 版 codex 设为 false，避免 tags 冲突
+    cmd: ["npx", "-y", "@zed-industries/codex-acp"]
+    workdir: ~/projects
+    timeout: 1800
+    reuse_session: false       # true = 多个任务共享上下文
+    permission:
+      allow_kinds: [read, search, think, fetch, edit]   # execute/delete 默认拒绝
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: [~/projects, ~/Obsidian/MyVault/agents/codex_acp]
+    tags: [code, refactor, test, bug]
+    pricing: {billing: subscription}   # 订阅制：不计费，只统计调用和 token
+  kiro:
+    type: cli                  # 同执行器的一次性 CLI 形态；已被下面 kiro_acp 取代（保留备用）
+    enabled: false             # 本机已登录（kiro-cli whoami → jerry1205@gmail.com，v3.8.2）
+    cmd: ['kiro-cli', 'chat', '--no-interactive', '--trust-tools=fs_read', '{prompt}']
+    # ↑ 不在 PATH，必须绝对路径。注意：kiro-cli 会自更新并**整体迁移安装目录**
+    #   （实测 3.5.0 从 H:\Kiro-Cli 自更新到 3.8.2 并存到 %LOCALAPPDATA%\kiro-cli），
+    #   升级后此路径可能再次失效
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 1
+    tags: [code, plan, review, aws]
+    pricing: {billing: subscription}   # AWS 账号计费（credits），不按 token 计价
+  kiro_acp:
+    type: acp                  # `kiro-cli acp`：同一执行器的 ACP 形态，有会话/流式/权限请求
+    enabled: true              # 2026-12-07 实测：握手 1.0s，真实 prompt 5.0s → "OK"
+                               # 注意：AWS Quick 桌面端里跑的编码 agent 就是这条命令（见 ~/.quickwork/profiles/*/acp_agents.json）
+    cmd: ['kiro-cli', 'acp', '--trust-tools=']
+    # --trust-tools=（空）表示不预信任任何工具：写/执行类工具会走 permission 请求，
+    # 由本适配器按 allow_kinds + allow_roots 决定；要放开就改成 --trust-tools=fs_read 或 -a（全放，慎用）
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 1
+    permission:
+      allow_kinds: [read, search, think, fetch, edit]   # edit 必须有：它是 code worker，要写文件
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: [~/projects, ~/Obsidian/MyVault/agents/kiro_acp]
+    tags: [code, plan, review, aws]
+    pricing: {billing: subscription}   # AWS 账号计费（credits），不按 token 计价
+  # 其他支持 ACP 的 harness 同理，只需换 cmd，例如：
+  #   gemini:      ["gemini", "--experimental-acp"]
+  #   openclaw / hermes：若提供 ACP 模式（待核实），填对应命令即可
+  deepseek:
+    type: http_openai          # 走 OpenAI 兼容接口
+    enabled: true
+    base_url: https://api.deepseek.com
+    model: deepseek-flash      # 官方当前推荐模型名；深度任务可换 deepseek-v4-pro（价格见下方注释）
+    api_key: ${DEEPSEEK_API_KEY}
+    timeout: 120
+    max_concurrency: 4
+    tags: [batch, summarize, translate, cheap]
+    pricing:                   # 元 / 百万 tokens，闲时价（2026-11 官方价，变动请以官网为准）
+      model: deepseek-flash
+      input: 1.0               # 输入，缓存未命中
+      input_cached: 0.02       # 输入，缓存命中
+      output: 4.0
+      # deepseek-v4-pro: input 4.5 / input_cached 0.15 / output 13.5
+      peak:                    # 高峰价 = 闲时价 × 2
+        multiplier: 2
+        tz: Asia/Shanghai
+        weekdays: [1, 2, 3, 4, 5]          # 周一至周五
+        hours: [[9, 12], [14, 18]]         # 9:00-12:00、14:00-18:00
+        holidays: []                        # 法定节假日按闲时计，按需填 "2027-01-01" 等
+  deepseek_pro:
+    type: http_openai          # 纯文本、无工具：专用于"审计/终审"这类只能看不能动的角色
+    enabled: true
+    base_url: https://api.deepseek.com
+    model: deepseek-v4-pro
+    api_key: ${DEEPSEEK_API_KEY}
+    timeout: 180
+    max_concurrency: 2
+    tags: [review, audit, deep]
+    pricing:                   # 元 / 百万 tokens（官方价，变动以官网为准）
+      model: deepseek-v4-pro
+      input: 4.5
+      input_cached: 0.15
+      output: 13.5
+  audit_ro:
+    type: acp                  # 只读审计执行器：能读文件核对，不能改、不能跑
+    enabled: true              # 2026-12-07 新增：解决"审计员读不到文件、只能信工人自述"的缺口
+    cmd: ['kiro-cli', 'acp', '--trust-tools=']
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 2
+    permission:
+      allow_kinds: [read, search, think]        # 关键：没有 edit / execute
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: []                           # 空的写白名单 = 任何写请求都会被拒
+    tags: [audit, review]
+    pricing: {billing: subscription}   # AWS 账号计费（credits）
+  openclaw:
+    type: acp                  # 已核实: `openclaw acp` = stdio ACP 桥，转发到 OpenClaw Gateway
+    enabled: false             # 2026-12-07 实测：握手 4.0s + session/new OK，但**任务跑不出结果**
+                               #   证据：session/prompt 82s/97s 两次都 end_turn、0 条 agent_message_chunk、无权限请求；
+                               #        改跑 CLI `openclaw agent -m ...` 报 "Couldn't connect to the AI service"；
+                               #        auth_profile_store 里 0 条凭据、无 DEEPSEEK_API_KEY → **模型凭据缺失**
+                               #   结论：ACP/Gateway 链路正常，缺的是模型 API key。补 key 后再置 true
+    cmd: ["openclaw", "acp"]   # 远程: 追加 "--url", "wss://host:18789", "--token", "<token>"
+                               # 指定 agent: 追加 "--session", "agent:main:main"
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 2
+    permission:
+      allow_kinds: [read, search, think, fetch]
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: [~/projects, ~/Obsidian/MyVault/agents/openclaw]
+    tags: [assistant, schedule, reminder, browse]
+  hermes:
+    type: acp                  # 已核实: `hermes acp` 以 ACP server 运行（stdio）
+    enabled: true              # 2026-12-07 16:55 实测通过：ACP 真实 prompt 12.5s，end_turn + agent_message_chunk
+                               #   模型：nvidia/nemotron-3.5-lightning:free（OpenRouter 免费档，key 走 .env 的 OPENROUTER_API_KEY）
+                               #   ⚠️ 两个前置条件：
+                               #     ① hermes gateway 必须在跑（手工 spawn，非服务；重启后失效，需 `hermes gateway start`）
+                               #     ② gateway 里若有卡住的长会话会拒绝重启，要 `hermes gateway stop --yes`
+                               #   ⚠️ platforms.weixin 已临时关闭（缺 WEIXIN_TOKEN 会让 gateway 直接退出）
+    cmd: ["hermes", "acp"]
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 2
+    permission:
+      allow_kinds: [read, search, think, fetch]
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: [~/projects, ~/Obsidian/MyVault/agents/hermes]
+    tags: [research, memory, skills]
+  dsh:
+    type: acp                  # 已核实: DeepSeek Harness 的 ACP 是一个 profile
+    enabled: false
+    cmd: ["dsh", "--profile", "acp"]
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 2
+    permission:
+      allow_kinds: [read, search, think, fetch, edit]
+      allow_roots: [~/projects, ~/Obsidian/MyVault]
+      write_roots: [~/projects, ~/Obsidian/MyVault/agents/dsh]
+    tags: [code, agent, plugin]
+  dsh_headless:
+    type: cli                  # 备选: 单次任务，输出最终答案后退出
+    enabled: true              # 2026-12-07 启用：补上 shell 岗（空岗）
+    cmd: ["dsh", "--profile", "headless", "{prompt}"]
+    # 实测：dsh 从 argv 收多行 prompt **不会截断**（三行标记全回）；stdin 反而报 "a task is required"
+    workdir: ~/projects
+    timeout: 900
+    tags: [batch, shell]
+    pricing: {billing: subscription}
+  workbuddy:
+    type: cli                  # 官方 npm 包 @tencent-ai/codebuddy-code（2026-12-07 装，v2.189.0）
+    enabled: true              # 2026-12-07 已登录并通过真实调用：`-p "只回复 OK"` → 9s → "OK"
+    # 多行 prompt 实测：argv 与 stdin 两种方式都能完整送达（不像 codex 会被截断），故沿用 -p "{prompt}"
+    # 走过的弯路（别再试）：
+    #   1) WorkBuddy 自带的 cli\bin\codebuddy 是薄壳 → MODULE_NOT_FOUND
+    #   2) cli\dist\codebuddy-lite-wb.mjs 能跑 -p，但它是**纯 headless 包**，
+    #      跑交互直接报 "Interactive mode is unavailable ... headless bundle (no TUI)"，没法 /login
+    #   ⇒ 必须用官方 npm 包（带 TUI），登录一次即可
+    cmd: ["codebuddy", "-p", "--permission-mode", "acceptEdits"]
+    # --permission-mode acceptEdits：非交互模式下 Write/Edit 会被默认策略拒绝（无法弹审批），
+    # 必须显式放开"自动接受文件编辑"；不放开则模型只能回一句"Write 工具被权限策略拒绝"。
+    # 用 acceptEdits 而不是 -y/bypassPermissions：后者连 Bash 审批也跳过，风险更大。
+    prompt_via: stdin          # ⚠️ 必须走 stdin：多行 prompt 经 Windows argv 只到第一行
+                               # （实测 workbuddy 只收到上下文首行"记忆协议"，任务正文全丢）
+                               # codebuddy -p 无参数时读 stdin，已验证三行标记完整送达
+    workdir: ~/workbuddy-sandbox   # 首次启用前先建好这个目录
+    timeout: 900
+    max_concurrency: 1
+    tags: [office, doc, ppt, excel, report]
+    pricing: {billing: subscription}   # 订阅制：不计费，只统计调用和 token
+  quick:
+    type: cli                  # Quick 本身不是执行器：它是 ACP **客户端** + 带鉴权的本地 UI 后端
+    enabled: false             # 不要启用；它的编码能力来自 kiro-cli（已由上面的 kiro_acp 接入）
+    # 2026-12-07 实测（推翻上一版判断）：
+    #   - %USERPROFILE%\.quickwork\profiles\<profile>\acp_agents.json 里写着：
+    #       {"id":"acp-kiro","command":"kiro-cli","args":["acp"]}  ← Quick 启动的就是 kiro-cli acp
+    #   - 本地 OutpostServer(127.0.0.1:8780) 除 /health 外**所有路径都 401**（连我瞎编的 /rpc、/agent/run 也 401），
+    #     说明是兜底鉴权中间件，无法靠状态码反推 API；token 由 Electron 侧持有，不在任何可读文件里
+    #   ⇒ 结论：把 Quick 当 harness 没有意义。要它的能力，就用 kiro_acp（同一执行器）。
+    #      若将来 Quick 开放 MCP/HTTP 开发者接口，再按那套契约写 adapter。
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 1
+    tags: [assistant, office, search, aws]
+    pricing: {billing: subscription}   # AWS 账号计费，不按 token 计价
+
+team:
+  commander: deepseek        # 规划 / 汇总 / 交付：纯文本活，便宜且快
+  auditor: audit_ro          # 独立审计：**能读文件核对、不能改不能跑**（kiro-cli 只读权限）
+                             # 之前用 hermes 当审计��它会自己 mkdir/写文件/跑测试，4 分钟没审完
+                             # 之前用 deepseek_pro 当审计：只能看工人自述，读不到文件 → 审"口径"而非"事实"
+  workers:                   # 角色 → 执行器优先级（取第一个 enabled 的）
+    # 顺序即"默认偏好"：kiro_acp 快 4.5 倍（实测 13.5s vs 60.5s），用于只写不跑的活；
+    # 子任务标注 needs_exec=true（要跑测试/构建自验证）时，会自动跳过不能执行命令的执行器 → 落到 codex
+    code:     [kiro_acp, codex]
+    text:     [deepseek]     # 纯文本生成/改写
+    office:   [workbuddy]    # 文档/PPT/Excel/报告：codebuddy 官方 CLI（已登录）
+    research: [hermes]       # 带工具的检索/阅读
+    shell:    [dsh_headless]
+  role_hints:                # 给指挥官看的岗位说明（否则它只会按名字猜）
+    code:     "改代码 / 写脚本 / 需要跑测试或命令验证（能写文件、能执行命令）"
+    text:     "纯文本生成或改写，**不能读写文件**、不能执行命令"
+    office:   "产出文档类文件（Markdown/Word/表格/PPT），能写文件；适合周报、方案、汇报材料"
+    research: "检索、阅读、核对资料（能读文件，不能写）"
+    shell:    "执行 shell 命令做运维/批处理"
+  role_fallback:             # 角色能力不匹配时的改派目标（确定性，不靠模型猜）
+    needs_write: office      # 要落文件但角色只配了纯文本执行器 → 改派 office 岗
+    needs_exec: code         # 要跑命令验证但角色不能执行 → 改派 code 岗
+  deliverables_dir: deliverables   # 交付物落盘目录（相对项目根）
+  deliverables_keep: 20            # 只保留最近 N 条，超出自动清理旧目录（0 = 不清理）
+  archive:                         # 归档区体积治理（archive/ 只增不减，会撑爆 backup.max_mb）
+    max_mb: 60                     # 归档区上限；0 = 不设上限（只压缩不淘汰）
+    compress_after_days: 30        # mtime 老于 N 天的 run 目录 → <year>/<id>.tar.gz（--restore 可解回）
+    evict: false                   # true 才允许「压缩后仍超上限就删最老的包」；开启前确认载荷已备份
+    evict_requires_commit: true    # 淘汰前要求该包已在 deliverables 的 git 提交里（删了也能从 .git 恢复）
+    # min_pack_kb: 4               # 小于 N KB 的 run 不打包（小文本打包反而更大），默认 4
+  max_subtasks: 6
+  audit:
+    max_rework: 1            # 打回上限；超限则带缺陷交付并在报告里标注
+    require_evidence: true   # 审计结论必须引产出原文，拿不出证据的验收项算 fail
+
+console:
+  host: 127.0.0.1              # 只在本机访问；手机访问改成 0.0.0.0（此时必须设置 token）
+  port: 8787
+  token: ${CONSOLE_TOKEN}      # 生成: python -c "import secrets; print(secrets.token_urlsafe(24))"
+
+usage:
+  ledger: data/usage.jsonl     # 账本，每次调用一行
+  tz: Asia/Shanghai            # 按北京时间切日 / 月
+  currency: CNY
+  budget:
+    daily: 20                  # 全局每日上限（元）
+    monthly: 300               # 全局每月上限（元）
+    warn_ratio: 0.8            # 用到 80% 告警
+    on_exceed: block           # block = 超限拒绝（任务自动回退 default）；warn = 只告警
+    per_harness:
+      deepseek: {daily: 10}
+      codex: {daily_calls: 60}           # 订阅制按次数限
+      codex_acp: {daily_calls: 60}
+      workbuddy: {daily_calls: 30}
+  # 未配置 pricing 的 harness（openclaw/hermes/dsh 等走各自后端模型）只统计、不计费；
+  # 如果知道它们底层用的模型和价格，照 deepseek 的格式补 pricing 即可
+
+router:
+  default: deepseek
+  llm_fallback: true           # 规则没命中时让 deepseek 选 harness

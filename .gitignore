@@ -1,0 +1,36 @@
+# ---- 本机配置（绝不入库）----
+config.yaml
+config.yaml.bak*
+config.generated.yaml
+.env
+.env.local
+
+# ---- 运行产物 ----
+deliverables/
+plans/
+data/
+_evidence/
+*.log
+logs/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 前端/设计 ----
+design-studio/
+node_modules/
+
+# ---- 系统垃圾 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本机一次性补丁脚本（已执行完毕，不入库）----
+/_*.py

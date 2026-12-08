@@ -1,0 +1,5 @@
+httpx
+pyyaml
+fastapi
+uvicorn
+tzdata   # Windows 上 zoneinfo 需要
