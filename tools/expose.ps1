@@ -54,18 +54,17 @@ function Restart-Console {
         }
     }
     Start-Sleep -Milliseconds 800
-    $out = Join-Path $env:TEMP "agent_core_serve.out.log"
-    $err = Join-Path $env:TEMP "agent_core_serve.err.log"
-    Start-Process -FilePath "python" -ArgumentList "main.py", "serve" -WorkingDirectory $root `
-        -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+    # 用 serve.cmd 里的 `start /b` 起独立进程：直接 Start-Process 会把调用者的管道挂住
+    $launcher = Join-Path $root "tools\serve.cmd"
+    & cmd /c "`"$launcher`""
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
         if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
-            Write-Host "  控制台已启动：http://127.0.0.1:$Port/"
+            Write-Host "  控制台已启动：http://127.0.0.1:$Port/（日志 %TEMP%\agent_core_serve.log）"
             return
         }
     }
-    throw "控制台没起来，看日志：$err"
+    throw "控制台没起来，看日志：$env:TEMP\agent_core_serve.log"
 }
 
 function Get-TailnetHost {
