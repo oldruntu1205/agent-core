@@ -28,6 +28,7 @@ agent-core/
 ## 跑起来
 ```bash
 pip install -r requirements.txt
+python tests/run_all.py                          # 一键门禁：全部用例 + 归档账本 + 备份闸门自检
 export DEEPSEEK_API_KEY=sk-...
 python main.py "总结一下 Agent 编排的要点" --to deepseek
 python main.py "给 utils.py 补单元测试"        # 命中 code → codex
