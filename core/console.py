@@ -86,7 +86,30 @@ class ConsoleAPI:
                 "month_cost": round(mon.get("cost", 0.0), 4),
                 "budget": {"daily": u.budget.get("daily"), "monthly": u.budget.get("monthly")},
                 "pending_proposals": await self._pending_count(),
-                "backup": getattr(self, "_backup_last", None)}
+                "backup": getattr(self, "_backup_last", None),
+                "archive": self._archive_status()}
+
+    def _archive_status(self) -> dict | None:
+        """归档区体积/上限 + 备份预算（15s 缓存，避免每次轮询都遍历目录）。"""
+        ts, cached = getattr(self, "_arch_cache", (0.0, None))
+        if time.time() - ts < 15:
+            return cached
+        out = None
+        try:
+            from core.archive import report
+            r = report(self.cfg)
+            out = {"enabled": bool(r.get("enabled")),
+                   "total_mb": r.get("total_mb", 0.0),
+                   "cap_mb": r.get("cap_mb", 0.0),
+                   "over_cap": bool(r.get("over_cap")),
+                   "runs": r.get("runs", 0), "packs": r.get("packs", 0),
+                   "evicted_count": r.get("evicted_count", 0),
+                   "deliverables_mb": r.get("deliverables_mb", 0.0),
+                   "backup_max_mb": r.get("backup_max_mb", 0.0)}
+        except Exception:
+            out = None
+        self._arch_cache = (time.time(), out)
+        return out
 
     # ---------------- 任务 ----------------
     @staticmethod

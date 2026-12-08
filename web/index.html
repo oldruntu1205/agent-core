@@ -509,6 +509,18 @@ function statusView(s){
       <span class="spacer"></span><span class="mut">${h.running||0} / ${h.max_concurrency||1}</span>
     </div>
     <div class="mut">${(h.tags||[]).map(esc).join(" · ")||"—"}</div></div>`).join("");
+  const ar=s.archive, bk=s.backup;
+  const n=(v,d=2)=>(typeof v==="number"?v:0).toFixed(d);
+  const arChip = !ar ? '<span class="chip">未启用</span>'
+    : ar.over_cap ? '<span class="chip st-failed">超上限</span>'
+    : '<span class="chip st-done">正常</span>';
+  const arBody = !ar ? '<div class="mut">未读取到归档状态</div>' : `
+      <div class="kv2" style="grid-template-columns:auto 1fr">
+        <span class="k">归档区</span><span class="v ${ar.over_cap?"st-failed":""}">${n(ar.total_mb,3)} MB${ar.cap_mb?` / ${ar.cap_mb} MB`:"（未设上限）"}</span>
+        <span class="k">交付物目录</span><span class="v">${n(ar.deliverables_mb)} MB${ar.backup_max_mb?` / ${ar.backup_max_mb} MB`:"（未设上限）"}</span>
+        <span class="k">未压缩/已压缩/已淘汰</span><span class="v">${ar.runs??0} / ${ar.packs??0} / ${ar.evicted_count??0}</span>
+      </div>
+      <div class="mut">${bk?`${bk.ok?"✅ 上次备份成功":"⛔ 上次备份失败"}（exit=${bk.code}${bk.at?" · "+esc(bk.at):""}）`:"本次启动后还没有跑过备份"}</div>`;
   return `<div class="card">
     <div class="hd2"><span>SYSTEM</span><span>UPTIME ${dur(s.uptime)}</span></div>
     <div class="bd" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">
@@ -519,6 +531,10 @@ function statusView(s){
       <div class="kv2" style="grid-template-columns:auto 1fr"><span class="k">今日</span><span class="v">${money(s.today_cost||0)}</span>
         <span class="k">待审</span><span class="v">${s.pending_proposals??0}</span></div>
     </div>
+  </div>
+  <div class="card">
+    <div class="hd2"><span>ARCHIVE · 归档体积</span>${arChip}</div>
+    <div class="bd" style="display:grid;grid-template-columns:1fr;gap:8px">${arBody}</div>
   </div>
   <div class="ledrow">${s.harnesses.map(led).join("")||'<div class="mut">没有启用的 harness</div>'}</div>
   ${rows||'<div class="empty">没有启用的 harness</div>'}
