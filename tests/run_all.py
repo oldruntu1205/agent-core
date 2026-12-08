@@ -11,8 +11,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CASES = ["test_acp.py", "test_archive.py", "test_backup.py", "test_team.py",
-         "test_vault_expire.py", "test_vault_inject.py"]
+CASES = ["test_acp.py", "test_archive.py", "test_backup.py", "test_console_bind.py",
+         "test_team.py", "test_vault_expire.py", "test_vault_inject.py"]
 
 
 def run(args, label):

@@ -504,12 +504,39 @@ vault:
 
 五个页面：**任务**（提交、选执行器、看输出）· **计划**（拆解进度和子任务结果）· **记忆**（审核提议）· **费用**（预算进度、各执行器明细、14 天趋势）· **状态**（各 harness 是否可用、并发）
 
-### 用手机访问
-1. 生成 token：`python -c "import secrets; print(secrets.token_urlsafe(24))"`，设到环境变量 `CONSOLE_TOKEN`
-2. `config.yaml` 里 `console.host` 改成 `0.0.0.0`（不设 token 会拒绝启动）
-3. 启动后终端会打印 `http://<局域网IP>:8787/#t=<token>`，手机连同一个 Wi-Fi 打开这个链接，token 会存在手机浏览器里
-4. Windows 第一次会弹防火墙提示，选"专用网络"允许
-5. 在外面用：建议装 Tailscale，**不要**把端口直接映射到公网（这些 agent 能执行命令）
+### 访问方式（默认仅本机；对外只是可选项，不绑定任何软件）
+
+默认 `console.host: 127.0.0.1` → 只有本机能开 `http://127.0.0.1:8787/`。
+要手机/别的设备用，一条命令切换（**不改配置文件**，环境变量驱动，随时可回退）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1                # 仅本机（默认 / 回退）
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Mode lan      # 局域网：手机同一 Wi-Fi
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Mode lan -OpenFirewall   # 顺带放行防火墙（管理员）
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Mode tailscale           # 可选：Tailscale 私有网
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Stop          # 收起，回到仅本机
+powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Rotate        # 轮换口令（旧口令立即失效）
+```
+
+| 方式 | 需要什么 | 适合 |
+|---|---|---|
+| 本机 | 无 | 自己在这台机器用（默认） |
+| 局域网 | 无（同一 Wi-Fi） | 手机 / 平板；首次可能要放行防火墙 |
+| 自建反代 | nginx / caddy + 你自己的证书 | 有域名、要 HTTPS、要对公网 |
+| Tailscale | 装 Tailscale 并登录（**可选**） | 不在同一网络，又不想暴露公网 |
+
+- 口令：`.env` 的 `CONSOLE_TOKEN`（脚本生成，不回显）。非本机访问必须 ≥16 位，否则**拒绝启动**（两条入口同一把锁）。
+- 手动起服务：`tools\serve.cmd`（幂等：已在监听就什么都不做）；日志 `%TEMP%\agent_core_serve.log`。
+- 环境变量覆盖：`CONSOLE_HOST=0.0.0.0`、`CONSOLE_PORT=9000`（优先于 `config.yaml`），用完删掉即回默认。
+- 反代示例（caddy，自带证书）：
+
+```
+console.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+- ⚠️ 这个控制台能提交「在本机执行命令」的任务：别把 8787 直接映射到公网；要对公网就走反代 + 口令 + 反代层鉴权/白名单。
 
 ### API
 | 方法 | 路径 | 说明 |

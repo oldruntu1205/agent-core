@@ -669,13 +669,26 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
+def resolve_bind(cfg: dict):
+    """决定监听地址/端口：环境变量 > config.yaml > 默认本机。
+
+    CONSOLE_HOST / CONSOLE_PORT 只影响「怎么暴露」，不改配置文件，便于临时切换与回退。
+    非回环地址必须配 token（≥16 位），否则拒绝启动。
+    """
+    c = cfg.get("console") or {}
+    host = (os.environ.get("CONSOLE_HOST") or c.get("host") or "127.0.0.1").strip()
+    port = int(os.environ.get("CONSOLE_PORT") or c.get("port") or 8787)
+    token = c.get("token") or ""
+    if host not in LOOPBACK and len(token) < 16:
+        raise SystemExit("⛔ 控制台对局域网开放时必须设置 token（至少 16 位）\n"
+                         "   生成一个：python -c \"import secrets; print(secrets.token_urlsafe(24))\"\n"
+                         "   写入 .env 的 CONSOLE_TOKEN（本机装一次即可）")
+    return host, port, token
+
+
 def serve(cfg: dict):
     import uvicorn
-    c = cfg.get("console") or {}
-    host, port, token = c.get("host", "127.0.0.1"), int(c.get("port", 8787)), c.get("token") or ""
-    if host not in LOOPBACK and len(token) < 16:
-        raise SystemExit("⛔ 控制台对局域网开放时必须设置 console.token（至少 16 位）\n"
-                         "   生成一个：python -c \"import secrets; print(secrets.token_urlsafe(24))\"")
+    host, port, token = resolve_bind(cfg)
     app = create_app(cfg)
     shown = lan_ip() if host in ("0.0.0.0", "::") else host
     print(f"\n  控制台：http://{shown}:{port}/" + (f"#t={token}" if token else "") +

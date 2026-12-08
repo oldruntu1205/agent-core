@@ -1,22 +1,23 @@
-﻿<#
-  把本机控制台暴露给「你自己的设备」（走 Tailscale，不映射公网端口）。
+<#
+  控制台访问方式切换（不绑定任何特定传输，Tailscale 只是可选项之一）
 
-  安全边界：
-    - 只有同一个 tailnet 里的设备能访问；不开放公网、不改路由器端口
-    - 必须带口令：CONSOLE_TOKEN 写在 .env（gitignored），页面首次打开输入一次即记住
-    - 这个控制台能提交会在本机执行命令的任务，所以「谁能访问」只有你决定
+    powershell -ExecutionPolicy Bypass -File tools\expose.ps1                  # 默认：仅本机 127.0.0.1
+    ... -Mode lan                                                             # 局域网：手机/AirPlay 同 Wi-Fi 可访问
+    ... -Mode lan -OpenFirewall                                               # 同时放行 Windows 防火墙（需管理员）
+    ... -Mode tailscale                                                       # 可选：Tailscale 私有网 HTTPS
+    ... -Mode local  或  -Stop                                                # 收起，回到仅本机
+    ... -Rotate                                                               # 轮换口令（旧口令立即失效）
 
-  用法：
-    powershell -ExecutionPolicy Bypass -File tools\expose.ps1            # 生成/复用口令 + 起 serve + 打印地址
-    powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Rotate    # 轮换口令（旧口令立即失效）
-    powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Stop      # 撤销暴露
-
-  幂等：重复执行只会确认口令存在、服务在跑、serve 已配置。
+  安全边界：非本机访问一律要求口令（.env 的 CONSOLE_TOKEN，≥16 位），否则拒绝启动。
+  口令不回显；页面首次打开用 #t=<token> 或登录框粘贴一次即可。
 #>
 param(
+    [ValidateSet("local", "lan", "tailscale")]
+    [string]$Mode = "local",
     [int]$Port = 8787,
-    [switch]$Stop,
-    [switch]$Rotate
+    [switch]$OpenFirewall,
+    [switch]$Rotate,
+    [switch]$Stop
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,7 +43,7 @@ function Set-TokenInEnv([string]$value) {
     Set-Content -Path $envFile -Value $out -Encoding UTF8
 }
 
-function Restart-Console {
+function Stop-Console {
     $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
     foreach ($c in $conns) {
         $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)" -ErrorAction SilentlyContinue
@@ -50,67 +51,118 @@ function Restart-Console {
             Write-Host "  停止旧控制台 PID=$($c.OwningProcess)"
             Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
         } elseif ($p) {
-            throw "端口 $Port 被别的进程占用（PID=$($c.OwningProcess)：$($p.CommandLine)），先处理它再跑本脚本"
+            throw "端口 $Port 被别的进程占用（PID=$($c.OwningProcess)：$($p.CommandLine)）"
         }
     }
     Start-Sleep -Milliseconds 800
-    # 用 serve.cmd 里的 `start /b` 起独立进程：直接 Start-Process 会把调用者的管道挂住
-    $launcher = Join-Path $root "tools\serve.cmd"
-    & cmd /c "`"$launcher`""
-    for ($i = 0; $i -lt 20; $i++) {
+}
+
+function Start-Console([string]$hostAddr) {
+    $env:CONSOLE_HOST = $hostAddr
+    $env:CONSOLE_PORT = "$Port"
+    & cmd /c "`"$(Join-Path $root 'tools\serve.cmd')`"" | Out-Null
+    for ($i = 0; $i -lt 24; $i++) {
         Start-Sleep -Milliseconds 500
         if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
-            Write-Host "  控制台已启动：http://127.0.0.1:$Port/（日志 %TEMP%\agent_core_serve.log）"
+            Write-Host "  已启动：监听 $hostAddr`:$Port（日志 $env:TEMP\agent_core_serve.log）"
             return
         }
     }
     throw "控制台没起来，看日志：$env:TEMP\agent_core_serve.log"
 }
 
-function Get-TailnetHost {
-    $json = & $tsExe status --json | ConvertFrom-Json
-    return $json.Self.DNSName.TrimEnd('.')
+function Test-Local {
+    param([string]$url, [string]$token)
+    $code = (curl.exe -s -o NUL -w "%{http_code}" --max-time 10 -H "Authorization: Bearer $token" "$url/api/status")
+    if ($code -eq "200") { return "OK（带口令 200）" }
+    return "HTTP $code"
 }
 
-if ($Stop) {
-    & $tsExe serve reset
-    Write-Host "已撤销 Tailscale serve（控制台仍只在本机 127.0.0.1:$Port 可用）"
-    exit 0
+function Get-LanIps {
+    # 只列「真局域网」：过滤回环、Tailscale、虚拟网卡（VirtualBox/WSL/TUN 之类）
+    Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.IPAddress -notmatch '^(127\.|169\.254\.)'
+            $_.InterfaceAlias -notmatch 'Tailscale|vEthernet|VirtualBox|Loopback|TUN|WSL|Clash'
+        } |
+        ForEach-Object { "$($_.IPAddress)  [$($_.InterfaceAlias)]" } |
+        Select-Object -Unique
 }
 
-# 1) 口令：没有就生成，-Rotate 强制换
+# ---- 口令 ----
 $token = if ($Rotate) { $null } else { Get-TokenFromEnv }
 if (-not $token -or $token.Length -lt 16) {
     $token = (& python -c "import secrets;print(secrets.token_urlsafe(32))").Trim()
     Set-TokenInEnv $token
-    Write-Host "  已写入新口令到 .env（CONSOLE_TOKEN，长度 $($token.Length)）"
+    Write-Host "  已写入新口令到 .env（CONSOLE_TOKEN）"
 }
-$env:CONSOLE_TOKEN = $token      # 让随后启动的子进程继承
+$env:CONSOLE_TOKEN = $token
 
-# 2) 本机确认服务可用（带口令）
-Restart-Console
-$hdr = @{ Authorization = "Bearer $token" }
-try {
-    $st = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/status" -Headers $hdr -TimeoutSec 10
-    Write-Host ("  自检：执行器 {0}/{1} 可用；今日 ¥{2}" -f `
-        (($st.harnesses | Where-Object { $_.healthy -ne $false }).Count), $st.harnesses.Count, $st.today_cost)
-} catch {
-    throw "带口令访问 /api/status 失败：$($_.Exception.Message)"
+# ---- 收起 ----
+if ($Stop -or $Mode -eq "local") {
+    if (Test-Path $tsExe) { & $tsExe serve reset *> $null }
+    Stop-Console
+    Start-Console "127.0.0.1"
+    Write-Host "`n========== 仅本机 ==========" -ForegroundColor Green
+    Write-Host "  地址： http://127.0.0.1:$Port/"
+    Write-Host "  自检： $(Test-Local "http://127.0.0.1:$Port" $token)"
+    Write-Host "  对外： tools\expose.ps1 -Mode lan  或  -Mode tailscale"
+    Write-Host "============================"
+    exit 0
 }
 
-# 3) Tailscale serve（HTTPS，仅 tailnet 内可见）
-Write-Host "  配置 tailscale serve ..."
-& $tsExe serve --bg --https=443 "http://127.0.0.1:$Port"
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "⛔ tailscale serve 失败：需要在 Tailscale 管理台为该 tailnet 开启 HTTPS/MagicDNS 后重试" -ForegroundColor Red
-    exit 2
+# ---- 局域网 ----
+if ($Mode -eq "lan") {
+    Stop-Console
+    Start-Console "0.0.0.0"
+    $ips = @(Get-LanIps)
+    if ($OpenFirewall) {
+        try {
+            $ruleName = "Agent Core Console $Port"
+            if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow `
+                    -Protocol TCP -LocalPort $Port -Profile Private | Out-Null
+                Write-Host "  已添加入站规则（仅「专用网络」）：$ruleName"
+            } else { Write-Host "  入站规则已存在：$ruleName" }
+        } catch { Write-Host "  ⚠ 防火墙规则添加失败（可能不是管理员）：$($_.Exception.Message)" }
+    }
+    Write-Host "`n========== 局域网可访问（需口令）==========" -ForegroundColor Green
+    foreach ($item in $ips) {
+        $ip = ($item -split '\s+')[0]
+        $desc = ($item -replace '^\S+\s*', '')
+        $u = "http://${ip}:$Port"
+        Write-Host ("  {0}   {1}   自检：{2}" -f $u, $desc, (Test-Local $u $token))
+    }
+    if (-not $ips) { Write-Host "  ⚠ 没找到局域网 IPv4 地址（先连上 Wi-Fi）" }
+    Write-Host "  口令： .env 的 CONSOLE_TOKEN（页面首次打开粘贴一次）"
+    if (-not $OpenFirewall) {
+        Write-Host "  手机打不开时多半是防火墙：再跑一次加 -OpenFirewall（需管理员）"
+    }
+    Write-Host "  收起： tools\expose.ps1 -Mode local"
+    Write-Host "=========================================="
+    exit 0
 }
-$hostName = Get-TailnetHost
 
-Write-Host ""
-Write-Host "========== 对外入口已就绪（仅你的 tailnet 可访问）==========" -ForegroundColor Green
-Write-Host "  地址： https://$hostName/"
-Write-Host "  口令： 见 .env 的 CONSOLE_TOKEN（本脚本不回显）"
-Write-Host "  其它设备：装 Tailscale 并用同一账号登录 → 打开上面的地址 → 粘贴口令"
-Write-Host "  撤销： powershell -ExecutionPolicy Bypass -File tools\expose.ps1 -Stop"
-Write-Host "=========================================================="
+# ---- Tailscale（可选）----
+if ($Mode -eq "tailscale") {
+    if (-not (Test-Path $tsExe)) {
+        Write-Host "⛔ 本机没装 Tailscale。可以改用：" -ForegroundColor Red
+        Write-Host "   tools\expose.ps1 -Mode lan          （手机同一 Wi-Fi，无需任何额外软件）"
+        Write-Host "   或自建反代（nginx/caddy）到 127.0.0.1:$Port 并自带证书"
+        exit 2
+    }
+    Stop-Console
+    Start-Console "127.0.0.1"
+    & $tsExe serve --bg --https=443 "http://127.0.0.1:$Port"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "⛔ tailscale serve 失败：确认管理台已开启 HTTPS/MagicDNS；或改用 -Mode lan" -ForegroundColor Red
+        exit 2
+    }
+    $dns = (& $tsExe status --json | ConvertFrom-Json).Self.DNSName.TrimEnd('.')
+    Write-Host "`n========== Tailscale 私有网 ==========" -ForegroundColor Green
+    Write-Host "  地址： https://$dns/"
+    Write-Host "  自检： $(Test-Local "https://$dns" $token)"
+    Write-Host "  收起： tools\expose.ps1 -Stop"
+    Write-Host "====================================="
+    exit 0
+}
