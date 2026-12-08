@@ -197,6 +197,30 @@ def case_evict_requires_commit():
     print("✅ 淘汰前置：未进 git 提交 → 拒绝删；提交后才允许淘汰")
 
 
+def case_evict_requires_identical_blob():
+    """淘汰前置：HEAD 里的包必须与本地包**逐字节一致**（只同路径已提交不够）"""
+    tmp = tempfile.mkdtemp(prefix="arch_ident_")
+    root = make_runs(tmp, [("old-1", 50), ("old-2", 40)], pad=20000)
+    archive.govern({"deliverables_dir": tmp,
+                    "archive": {"max_mb": 60, "compress_after_days": 30}}, apply=True)
+    sh(["git", "init", "-q"], tmp)
+    sh(["git", "add", "-A"], tmp)
+    sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "packs"], tmp)
+    # 老包被重打过（内容与 HEAD 不同）→ 删了就救不回旧版本，必须拒绝淘汰
+    old_pack = os.path.join(root, "2026", "old-1.tar.gz")
+    with open(old_pack, "ab") as f:
+        f.write(b"regenerated-after-commit")
+    _utime(old_pack, time.time() - 50 * DAY)      # 保持「最老」，否则淘汰会先挑另一个包
+    total = archive.dir_bytes(root)
+    cfg = {"deliverables_dir": tmp,
+           "archive": {"max_mb": (total - 1) / MB, "compress_after_days": 30, "evict": True}}
+    res = archive.govern(cfg, apply=True)
+    assert len(archive.list_packs(root)) == 2, "内容与提交不一致时不许淘汰"
+    assert any("内容不一致" in w for w in res["warnings"]), res["warnings"]
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("✅ 淘汰前置：包与 HEAD blob 内容不一致 → 拒绝淘汰（不是「路径存在就放行」）")
+
+
 def case_partial_cleanup():
     """残留目录：包与账本已完整，重跑只清残留，绝不重打包覆盖完整包（L1 必改项 1）"""
     tmp = tempfile.mkdtemp(prefix="arch_partial_")
@@ -358,6 +382,7 @@ def main():
     case_cap_without_evict()
     case_evict()
     case_evict_requires_commit()
+    case_evict_requires_identical_blob()
     case_partial_cleanup()
     case_restore_rejects_members()
     case_load_order_and_state()

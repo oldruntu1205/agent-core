@@ -178,12 +178,15 @@ team:
 ```yaml
 team:
   archive:
-    max_mb: 60                # 归档区上限；0 = 不设上限
+    max_mb: 60                # 治理目标（不是硬保证：小交付物与压不动的内容不会被压走）
     compress_after_days: 30   # mtime 老于 N 天就打包成 <年份>/<id>.tar.gz
     evict: false              # true 才允许「压缩后仍超上限就删最老的包」
-    evict_requires_commit: true  # 淘汰前要求包已在 deliverables 的 git 提交里
+    evict_requires_commit: true  # 淘汰前要求「HEAD 里的内容与本地包逐字节一致」
     # min_pack_kb: 4          # 小于 N KB 不打包（小文本打包反而更大）
 ```
+
+> `max_mb` 的语义是**治理目标**：超限时尽量压缩/淘汰并**如实告警**；超过 `min_pack_kb` 的小交付物、
+> 以及压不动的二进制不会因此消失。真正「拒绝推送」的硬闸门仍是 `backup.max_mb`（默认 100MB）。
 
 三段式，可逆优先：
 

@@ -6,6 +6,7 @@
 import importlib.util
 import io
 import os
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -17,6 +18,11 @@ bd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bd)
 
 SECRET_TEXT = b"key=sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
+def sh(args, cwd):
+    p = subprocess.run(args, cwd=str(cwd), capture_output=True, text=True)
+    assert p.returncode == 0, f"{' '.join(args)} → exit {p.returncode}: {p.stderr[:300]}"
 
 
 def case_scan_text():
@@ -89,7 +95,7 @@ def case_govern_before_backup():
     assert acts == ["pack"], res["actions"]
     assert (d / "archive" / "2026" / "old-run.tar.gz").is_file(), "应生成包"
     assert not run.exists(), "原目录应已回收"
-    assert bd.scan_secrets(d) in ([],), "干净内容不该误报"
+    assert bd.scan_secrets(d) == [], "干净内容不该误报"
     print("✅ 备份前自动治理：老归档目录被打包，且不触发密钥误报")
 
 
@@ -107,10 +113,55 @@ def case_govern_off_keeps_behavior():
     print("✅ 未配 team.archive：治理空转，老部署行为不变")
 
 
+def case_pending_push_scans_committed_pack():
+    """包被淘汰（工作区已删）后，推送检查仍必须拦住提交里的密钥（L1 r2 必改 2）"""
+    d = Path(tempfile.mkdtemp(prefix="bd_push_"))
+    ar = d / "archive" / "2026"
+    ar.mkdir(parents=True)
+    pack = ar / "bad-run.tar.gz"
+    with tarfile.open(pack, "w:gz") as tf:
+        ti = tarfile.TarInfo("bad-run/deliverable.md")
+        ti.size = len(SECRET_TEXT)
+        tf.addfile(ti, io.BytesIO(SECRET_TEXT))
+    sh(["git", "init", "-q", "-b", "main"], d)
+    sh(["git", "add", "-A"], d)
+    sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pack"], d)
+    pack.unlink()                                   # 模拟「治理先淘汰了它」
+    assert bd.scan_secrets(d) == [], "工作区确实已经看不到它"
+    hits = bd.scan_pending_push(d, "main")
+    assert any(x[0].startswith("commit:") and "bad-run.tar.gz" in x[0] for x in hits), hits
+    print("✅ 待推送提交扫描：包被淘汰后工作区无痕迹，仍能拦住要推上去的密钥")
+
+
+def case_backup_refuses_before_govern():
+    """端到端：包内有密钥且满足淘汰条件 → 备份必须先拒绝（不能先治理再扫描）"""
+    d = Path(tempfile.mkdtemp(prefix="bd_e2e_"))
+    ar = d / "archive" / "2026"
+    ar.mkdir(parents=True)
+    run = ar / "old-run"
+    run.mkdir()
+    (run / "deliverable.md").write_bytes(SECRET_TEXT)
+    ts = time.time() - 40 * 86400
+    os.utime(run, (ts, ts))
+    sh(["git", "init", "-q", "-b", "main"], d)
+    sh(["git", "add", "-A"], d)
+    sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "secret"], d)
+
+    cfg = {"team": {"deliverables_dir": str(d),
+                    "archive": {"max_mb": 0.0001, "compress_after_days": 30, "evict": True},
+                    "backup": {"remote": "https://example.invalid/x.git", "branch": "main"}}}
+    code = bd.backup(cfg, dry_run=True)
+    assert code == 2, f"必须拒绝推送，实际 exit={code}"
+    assert (run / "deliverable.md").exists(), "扫描在治理之前，目录不该被压掉"
+    print("✅ 端到端：含密钥且可淘汰 → 备份在治理之前就拒绝（exit=2），目录原封不动")
+
+
 def main():
     case_scan_text()
     case_scan_inside_tar()
     case_unreadable_tar()
+    case_pending_push_scans_committed_pack()
+    case_backup_refuses_before_govern()
     case_govern_before_backup()
     case_govern_off_keeps_behavior()
 

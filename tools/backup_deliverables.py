@@ -1,20 +1,29 @@
 """deliverables 自动备份到私有仓库
 
     python tools/backup_deliverables.py --init      # 第一次：git init + 关联远端 + 首推
-    python tools/backup_deliverables.py             # 平时：commit + push（有变化才做）
+    python tools/backup_deliverables.py             # 平时：治理归档 → 扫密钥 → commit + push
     python tools/backup_deliverables.py --dry-run   # 只看会做什么
     python tools/backup_deliverables.py --check     # 只做密钥扫描与体积检查
 
 安全闸门（任一命中就不推）：
-  1. 密钥扫描：sk-xxx / ghp_ / gho_ / AKIA / 私钥头 / 微信 token 形态
+  1. 密钥扫描，**三处都扫**：
+     a) 工作区文本文件
+     b) 归档包（.tar.gz）内部的文本成员 —— 体积治理会把 md 压进包里，只按后缀跳过等于开后门
+     c) 本次将推送的新增提交（origin/<branch>..HEAD）里的 blob
+        —— 治理可能先淘汰（删）含密钥的包，工作区看不见它，但提交仍会把内容推上去（2026-12-08 L1 指出）
   2. 体积上限：仓库总量超 max_mb（默认 100MB）
+
+顺序：先扫治理输入 → 治理归档区 → 复扫 → 体积判定 → commit → push。
+读不开的归档包按「命中」处理（fail-closed）：无法确认清白就不推。
 退出码：0 成功/无变化；2 被安全闸门拦下；1 其它失败
 """
 import argparse
+import io
 import os
 import re
 import subprocess
 import sys
+import tarfile
 from datetime import datetime
 from pathlib import Path
 
@@ -53,47 +62,105 @@ def backup_cfg(cfg) -> dict:
     return (cfg.get("team") or {}).get("backup") or {}
 
 
-def _scan_tar(path: Path, base: Path, hits: list) -> None:
-    """归档包也要扫：内容被打包成 .tar.gz 后已不是「文本文件」，
-    只按后缀跳过等于给密钥开一扇后门（2026-12-08 发现）。"""
-    import tarfile
-    rel = str(path.relative_to(base))
+def _dedupe(hits) -> list:
+    seen, out = set(), []
+    for h in hits:
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def _match_secret(text: str):
+    for label, pat in SECRET_PATTERNS:
+        if pat.search(text):
+            return label
+    return None
+
+
+def _scan_tar_stream(fileobj, label: str, hits: list) -> None:
+    """扫归档包内部：只扫文本后缀的成员；读不开 → fail-closed。"""
     try:
-        with tarfile.open(path, "r:gz") as tf:
+        with tarfile.open(fileobj=fileobj, mode="r:gz") as tf:
             for m in tf:
                 if not m.isfile() or not any(m.name.lower().endswith(s) for s in TEXT_SUFFIX):
                     continue
                 f = tf.extractfile(m)
                 if f is None:
                     continue
-                text = f.read(4 * 1024 * 1024).decode("utf-8", "ignore")
-                for label, pat in SECRET_PATTERNS:
-                    if pat.search(text):
-                        hits.append((f"{rel}::{m.name}", label))
-                        break
-    except (OSError, tarfile.TarError):
-        # 读不开就没法确认是否含密钥 → 按 fail-closed 处理，拒绝推送
-        hits.append((rel, "归档包不可读（无法确认是否含密钥）"))
+                text = f.read(8 * 1024 * 1024).decode("utf-8", "ignore")
+                label_found = _match_secret(text)
+                if label_found:
+                    hits.append((f"{label}::{m.name}", label_found))
+    except (OSError, tarfile.TarError, EOFError):
+        hits.append((label, "归档包不可读（无法确认是否含密钥）"))
 
 
 def scan_secrets(base: Path) -> list:
+    """工作区扫描：文本文件 + 每个 .tar.gz 的内部成员。"""
     hits = []
     for p in base.rglob("*"):
         if not p.is_file() or ".git" in p.parts:
             continue
+        rel = str(p.relative_to(base))
         if p.name.lower().endswith(ARCHIVE_SUFFIX):
-            _scan_tar(p, base, hits)
+            try:
+                with open(p, "rb") as f:
+                    _scan_tar_stream(f, rel, hits)
+            except OSError:
+                hits.append((rel, "归档包不可读（无法确认是否含密钥）"))
             continue
         if p.suffix.lower() not in TEXT_SUFFIX:
             continue
         try:
-            text = p.read_text(encoding="utf-8", errors="ignore")
+            label = _match_secret(p.read_text(encoding="utf-8", errors="ignore"))
         except Exception:
             continue
-        for label, pat in SECRET_PATTERNS:
-            if pat.search(text):
-                hits.append((str(p.relative_to(base)), label))     # 只报文件名与类型，不回显值
-                break
+        if label:
+            hits.append((rel, label))              # 只报文件名与类型，不回显密钥值
+    return hits
+
+
+def _git_blob(base: Path, rel: str):
+    p = subprocess.run(["git", "-C", str(base), "cat-file", "blob", f"HEAD:{rel}"],
+                       capture_output=True, timeout=120)
+    return p.stdout if p.returncode == 0 else None
+
+
+def scan_pending_push(base: Path, branch: str) -> list:
+    """扫「本次将要推送的新增提交」里的内容。
+
+    为什么必须扫：归档治理可能先把含密钥的包**淘汰（删掉）**，之后工作区就看不见它了，
+    但这条提交仍在 `origin/<branch>..HEAD` 里，push 会把密钥原样带上去。
+    """
+    try:
+        has_remote = subprocess.run(
+            ["git", "-C", str(base), "rev-parse", "--verify", "--quiet", f"origin/{branch}"],
+            capture_output=True).returncode == 0
+        if has_remote:
+            args = ["git", "-C", str(base), "diff", "--name-only", "--diff-filter=AMR",
+                    f"origin/{branch}..HEAD"]
+        else:
+            args = ["git", "-C", str(base), "ls-tree", "-r", "--name-only", "HEAD"]
+        p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return [("git", "无法列出待推送文件（无法确认是否含密钥）")]      # fail-closed
+    if p.returncode != 0:
+        return [("git", "无法列出待推送文件（无法确认是否含密钥）")]
+
+    hits = []
+    for rel in (x.strip() for x in p.stdout.splitlines()):
+        if not rel:
+            continue
+        data = _git_blob(base, rel)                 # blob 是原始字节，二进制安全
+        if data is None:
+            continue
+        if rel.lower().endswith(ARCHIVE_SUFFIX):
+            _scan_tar_stream(io.BytesIO(data), f"commit:{rel}", hits)
+        elif any(rel.lower().endswith(s) for s in TEXT_SUFFIX):
+            label = _match_secret(data.decode("utf-8", "ignore"))
+            if label:
+                hits.append((f"commit:{rel}", label))
     return hits
 
 
@@ -130,6 +197,11 @@ def ensure_repo(base: Path, remote: str, branch: str) -> None:
         sh(["git", "remote", "set-url", "origin", remote], base)
 
 
+def _gate(cfg, base: Path, branch: str) -> list:
+    """两道扫描合并去重：工作区（含包内）+ 待推送提交。"""
+    return _dedupe(scan_secrets(base) + scan_pending_push(base, branch))
+
+
 def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
     base = repo_dir(cfg)
     bc = backup_cfg(cfg)
@@ -149,7 +221,15 @@ def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
         print("deliverables 还不是 git 仓库（用 --init 初始化），跳过")
         return 0
 
-    # 先治理归档区，再判定体积：否则永远「撞闸门才知道」，而闸门只会打印一行 ⛔
+    # ① 先扫「治理输入」：治理会压缩/删除文件，先看清它将要处理的内容
+    hits = _gate(cfg, base, branch)
+    if hits:
+        print("⛔ 密钥扫描命中（治理前），拒绝推送：")
+        for f, label in hits[:10]:
+            print(f"   {f}  ← 疑似 {label}")
+        return 2
+
+    # ② 治理归档区
     try:
         gov = govern_archive(cfg)
         for act in gov.get("actions") or []:
@@ -159,9 +239,10 @@ def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
     except Exception as e:                       # 治理失败不该让备份流程直接崩
         print(f"   归档治理跳过（{type(e).__name__}: {e}）")
 
-    hits = scan_secrets(base)
+    # ③ 复扫：治理可能生成了新包（内容变了，必须重扫）
+    hits = _gate(cfg, base, branch)
     if hits:
-        print("⛔ 密钥扫描命中，拒绝推送：")
+        print("⛔ 密钥扫描命中（治理后），拒绝推送：")
         for f, label in hits[:10]:
             print(f"   {f}  ← 疑似 {label}")
         return 2
@@ -169,8 +250,7 @@ def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
     size = repo_size_mb(base)
     if size > max_mb:
         print(f"⛔ 体积 {size:.2f}MB 超过上限 {max_mb:g}MB，拒绝推送")
-        print("   先治理归档区：python tools/archivectl.py --apply"
-              "（压缩老交付物；仍超上限再按 team.archive.evict 策略淘汰）")
+        print("   归档治理已尽力（压缩/淘汰按 team.archive）；仍超限请调高 max_mb 或继续压缩")
         return 2
 
     sh(["git", "add", "-A"], base)
@@ -208,7 +288,8 @@ def main():
     cfg = load_config()
     if a.check:
         base = repo_dir(cfg)
-        hits = scan_secrets(base) if base.is_dir() else []
+        branch = (backup_cfg(cfg).get("branch") or "main")
+        hits = _gate(cfg, base, branch) if base.is_dir() else []
         print(f"体积 {(repo_size_mb(base) if base.is_dir() else 0):.2f}MB；密钥命中 {len(hits)}")
         for f, label in hits[:10]:
             print(f"   {f} ← {label}")

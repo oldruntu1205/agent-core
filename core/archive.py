@@ -423,14 +423,23 @@ def _pack_run(root: str, run: dict, manifest: dict) -> dict:
 
 
 # ---------------------------------------------------------------- 淘汰前置条件
-def _in_git_head(base: str, rel: str) -> bool:
-    """包是否已在 deliverables 的 git 提交里（删了工作区文件，仍能从 .git 对象恢复）。"""
+def _head_blob_sha256(base: str, rel: str) -> str | None:
     try:
-        p = subprocess.run(["git", "-C", base, "cat-file", "-e", f"HEAD:{rel}"],
-                           capture_output=True, timeout=30)
-        return p.returncode == 0
+        p = subprocess.run(["git", "-C", base, "cat-file", "blob", f"HEAD:{rel}"],
+                           capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+    return hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else None
+
+
+def _committed_identical(base: str, rel: str, path: str) -> bool:
+    """HEAD 里这份内容与本地包**逐字节一致**才算可恢复。
+
+    只证明「同路径已提交」不够：包被重打过时 HEAD 里可能是旧版本，删了救不回来
+    （L1 2026-12-08 第二轮指出）。
+    """
+    committed = _head_blob_sha256(base, rel)
+    return bool(committed) and committed == _sha256(path)
 
 
 def _remove_dir(path: str) -> int:
@@ -522,10 +531,11 @@ def govern(cfg, apply: bool = False, now: float | None = None) -> dict:
                         f"但 archive.evict=false，未删除任何包")
                     break
                 victim = min(packs, key=lambda x: x["mtime"])
-                if p["evict_requires_commit"] and not _in_git_head(base, f"archive/{victim['rel']}"):
+                if p["evict_requires_commit"] and not _committed_identical(
+                        base, f"archive/{victim['rel']}", victim["path"]):
                     res["warnings"].append(
-                        f"超上限，但 {victim['rel']} 还没进 git 提交（无法保证可恢复），停止淘汰；"
-                        f"先跑 tools/backup_deliverables.py 提交后再治理")
+                        f"超上限，但 {victim['rel']} 在 git 提交里不存在或内容不一致（无法保证可恢复），"
+                        f"停止淘汰；先跑 tools/backup_deliverables.py 提交后再治理")
                     break
                 try:
                     os.remove(victim["path"])
