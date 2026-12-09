@@ -24,6 +24,7 @@ import asyncio
 import ctypes
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -142,7 +143,13 @@ async def _run_quiet(args: list[str]) -> None:
 
 
 async def kill_tree(pid: int, *, force: bool = True) -> None:
-    """按 PID 回收进程树（Job Object 不可用时的退路）。对已退出的 PID 是 no-op。"""
+    """按进程组回收整棵树。对已退出的 PID 是 no-op。
+
+    POSIX 关键点：**不能用 `os.getpgid(pid)` 再 killpg**。超时路径里我们通常已经先
+    SIGTERM 掉了直接子进程（会话首领），此时 `getpgid(pid)` 会抛 ProcessLookupError，
+    于是整组从未被 kill —— 孙进程继续跑（CI 的 ubuntu job 实测到"标记文件仍在增长"）。
+    我们的子进程一律 `start_new_session=True` 启动，**pgid 恒等于 pid**，直接 killpg(pid)。
+    """
     if not pid or pid <= 0:
         return
     if os.name == "nt":
@@ -150,7 +157,7 @@ async def kill_tree(pid: int, *, force: bool = True) -> None:
         await _run_quiet(args)
         return
     try:
-        os.killpg(os.getpgid(pid), 9 if force else 15)
+        os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
         pass
 
