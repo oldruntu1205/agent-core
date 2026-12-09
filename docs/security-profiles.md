@@ -43,3 +43,6 @@
 4. **预算硬约束**只在配置了 `budget.per_harness.<h>.max_cost_per_call` 时成立；否则账本标记
    `budget_mode: soft`，只能事后统计，不得对外宣称硬限额。
 5. **本地词表/估算**：token 拿不到时按字符估算并标 `estimated`，成本报表不因此变成"精确值"。
+6. **备份密钥扫描的范围**：工作区文本文件、`.tar.gz` 包内文本成员、以及待推送历史对象里
+   同样后缀的文件。**二进制文件不在扫描范围内**——不能宣称"任意格式都已覆盖"
+   （见 `_evidence/v0.2.1-hardening/08-known-limitations.md`）。
