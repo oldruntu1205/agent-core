@@ -27,14 +27,25 @@ async def once(prompt, to, notes, plan, team=False):
         p = await Planner(o).run(prompt)
         for s in p.subtasks.values():
             print(f"  {s.status:8} {s.id} [{s.harness}] {s.prompt[:50]}")
-        print(f"\n=== 最终结果（已写入 plans/{p.id}.md）===\n{p.final.output or p.final.error}")
+        if p.final is None:
+            # P2-08：规划/汇总失败时 final 可能是 None，旧代码直接取 .output 抛 AttributeError
+            print(f"\n=== 最终结果（已写入 plans/{p.id}.md）===\n（没有生成最终结果：子任务全部失败或被跳过）")
+        else:
+            print(f"\n=== 最终结果（已写入 plans/{p.id}.md）===\n{p.final.output or p.final.error}")
     else:
         tid = await o.submit(Task(prompt=prompt, harness=to, context_notes=notes))
         await o.queue.join()
-        r = o.results[tid]
-        u = r.usage or {}
-        print(f"\n[{r.harness}] ok={r.ok} {r.seconds:.1f}s  tokens {u.get('input',0)+u.get('cached',0)}→{u.get('output',0)}"
-              f"{'(估算)' if u.get('estimated') else ''}  ¥{r.cost:.4f}\n{r.output or r.error}")
+        r = o.results.get(tid)
+        if r is None:
+            # P2-08：旧代码 o.results[tid] 直接下标；worker 崩溃/任务被取消时这里 KeyError，
+            # 把真正的失败原因盖掉了。改为如实报告 job 里的错误。
+            j = o.jobs.get(tid) or {}
+            print(f"\n[任务失败] {j.get('error') or '没有产生结果（执行中异常/被取消，详见日志）'}")
+        else:
+            u = r.usage or {}
+            print(f"\n[{r.harness}] ok={r.ok} {r.seconds:.1f}s  tokens "
+                  f"{u.get('input',0)+u.get('cached',0)}→{u.get('output',0)}"
+                  f"{'(估算)' if u.get('estimated') else ''}  ¥{r.cost:.4f}\n{r.output or r.error}")
     await o.close()
 
 def serve():

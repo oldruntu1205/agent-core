@@ -184,7 +184,7 @@ function setHash(h){try{history.replaceState(null,"",h)}catch(e){}}
 function reload(){try{reload()}catch(e){}}
 const TABS=[["tasks","📝","任务"],["plans","🧩","计划"],["team","👥","团队"],["memory","🧠","记忆"],["usage","💰","费用"],["status","⚙️","状态"]];
 const ST={queued:"排队中",running:"运行中",done:"完成",failed:"失败",skipped:"已跳过",pending:"等待",planning:"规划中",
-  auditing:"审计中",rework:"打回重做",delivered:"已交付"};
+  verifying:"核验中",auditing:"审计中",rework:"打回重做",review_required:"待复核",delivered:"已交付",cancelled:"已取消"};
 const PURPOSE={task:"任务执行",route:"路由判断",plan:"任务拆解",merge:"结果汇总"};
 const BILL={token:"按量计费",subscription:"订阅制",none:"不计费"};
 const S={es:false,teamItems:[],tab:"tasks",token:store.local.get("ac_token")||"",demo:false,status:null,open:new Set(),cache:{},html:"",timer:null,ticking:false};
@@ -225,13 +225,13 @@ function connectEvents(){
       S.teamItems=d.items||[];
       if(S.tab==="team"){
         const list=S.teamItems;
-        for(const r of list)if(!["delivered","failed"].includes(r.state)&&!S.open.has(r.id))S.open.add(r.id);
+        const FIN=["delivered","failed","review_required","cancelled"];for(const r of list)if(!FIN.includes(r.state)&&!S.open.has(r.id))S.open.add(r.id);
         if(!S.autoTeam&&list.length){S.autoTeam=true;S.open.add(list[0].id)}
         const leds=$("#teamleds");
         if(leds&&S.status){leds.innerHTML=(S.status.harnesses||[]).map(h=>`<div class="led ${h.healthy===false?"idle":""}"><i></i><b>${esc(h.name)}</b><span>${h.running||0}/${h.max_concurrency||1}</span></div>`).join("")}
         // 已完成的任务补详情（只补一次）
         (async()=>{
-          for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&(r.state==="delivered"||r.state==="failed")){
+          for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&!["planning","running","verifying","auditing","rework"].includes(r.state)){
             try{S.cache["team:"+r.id]=await api("/api/team/"+encodeURIComponent(r.id))}catch(e){}
           }
           paint(list.length?list.map(teamCard).join(""):'<div class="empty">还没有团队任务，在上面写一个业务目标试试</div>');
@@ -325,8 +325,8 @@ team:{
     if(leds&&S.status){leds.innerHTML=(S.status.harnesses||[]).map(h=>`<div class="led ${h.healthy===false?"idle":""}"><i></i><b>${esc(h.name)}</b><span>${h.running||0}/${h.max_concurrency||1}</span></div>`).join("")}
     const list=await api("/api/team");
     if(!S.autoTeam&&list.length){S.autoTeam=true;if(!S.open.has(list[0].id))S.open.add(list[0].id)}
-    for(const r of list)if(!["delivered","failed"].includes(r.state)&&!S.open.has(r.id))S.open.add(r.id)
-    for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&(r.state==="delivered"||r.state==="failed")){
+    for(const r of list)if(!["delivered","failed","review_required","cancelled"].includes(r.state)&&!S.open.has(r.id))S.open.add(r.id)
+    for(const r of list)if(S.open.has(r.id)&&!S.cache["team:"+r.id]&&!["planning","running","verifying","auditing","rework"].includes(r.state)){
       try{S.cache["team:"+r.id]=await api("/api/team/"+encodeURIComponent(r.id))}catch(e){}
     }
     paint(list.length?list.map(teamCard).join(""):'<div class="empty">还没有团队任务，在上面写一个业务目标试试</div>');
@@ -376,16 +376,20 @@ function planCard(p){
 
 function teamCard(r){
   const open=S.open.has(r.id),d=S.cache["team:"+r.id];
-  const CS={planning:"st-planning",running:"st-running",auditing:"st-running",rework:"st-running",delivered:"st-done",failed:"st-failed"};
-  const LB={planning:"规划中",running:"执行中",auditing:"审计中",rework:"打回重做",delivered:"已交付",failed:"失败"};
+  const CS={planning:"st-planning",running:"st-running",verifying:"st-running",auditing:"st-running",rework:"st-running",review_required:"st-failed",delivered:"st-done",failed:"st-failed",cancelled:"st-pending"};
+  const LB={planning:"规划中",running:"执行中",verifying:"核验中",auditing:"审计中",rework:"打回重做",review_required:"待复核（未通过验收）",delivered:"已交付",failed:"失败",cancelled:"已取消"};
   const a=r.audit||{};
   const vchip=a.verdict?`<span class="chip ${a.verdict==="pass"?"st-done":"st-failed"}">审计${a.verdict==="pass"?"通过":"未通过"}</span>`:"";
+  // P1-05：质量验收与产物落盘是两个独立状态，不能只看 state
+  const qtag=r.quality_state?`<span class="chip ${r.quality_state==="pass"?"st-done":(r.quality_state==="reject"?"st-failed":"st-pending")}">质量 ${esc(r.quality_state)}</span>`:"";
+  const atag=r.artifact_state?`<span class="chip ${r.artifact_state==="ok"?"st-done":(r.artifact_state==="failed"?"st-failed":"st-pending")}">产物 ${esc(r.artifact_state)}</span>`:"";
+  const btag=(r.delivery_blockers||[]).length?`<span class="chip st-failed" title="${esc((r.delivery_blockers||[]).join("；"))}">未达标 ${(r.delivery_blockers||[]).length}</span>`:"";
   const head=`<div class="tog" data-toggle="${esc(r.id)}">
     <div class="runhd"><span class="rid">RUN · ${esc(r.id)}</span>
-      <span class="chip ${CS[r.state]||"st-pending"}">${LB[r.state]||esc(r.state)}</span>${vchip}
+      <span class="chip ${CS[r.state]||"st-pending"}">${LB[r.state]||esc(r.state)}</span>${vchip}${qtag}${atag}${btag}
       <span class="spacer"></span><span class="mut">${ago(r.created)}${r.cost!=null?" · "+money(r.cost):""}</span></div>
     <div class="title">${esc(r.goal)}</div></div>`;
-  const LIVE=["planning","running","auditing","rework"];
+  const LIVE=["planning","running","verifying","auditing","rework"];
   const live=LIVE.includes(r.state);
   if(!open&&!live)return `<div class="card">${head}</div>`;
   if(!d&&live){
@@ -395,7 +399,7 @@ function teamCard(r){
     const pct=ts.length?Math.round((done+bad)/ts.length*100):(r.state==="planning"?4:8);
     const mins=Math.max(0,Math.round((Date.now()-new Date(r.created).getTime())/1000));
     const el=mins>=60?`${Math.floor(mins/60)}m${String(mins%60).padStart(2,"0")}s`:`${mins}s`;
-    const phase=({planning:"指挥官拆解中",running:"执行中",auditing:"审计中",rework:"打回重做"})[r.state]||r.state;
+    const phase=({planning:"指挥官拆解中",running:"执行中",verifying:"外部复核中",auditing:"审计中",rework:"打回重做"})[r.state]||r.state;
     const rows=ts.length?ts.map(t=>`<tr><td>${esc(t.id)}</td><td>${esc(t.role)}</td><td>${esc(t.harness||"-")}</td>
         <td class="g">${esc(t.prompt||"")}<small>${esc([t.needs_exec?"需自验证":"",t.needs_write?"需写文件":"",(t.verify||[]).map(v=>"exit="+v.exit).join(" ")].filter(Boolean).join(" · "))}</small></td>
         <td><span class="st ${({done:"ok",failed:"bad",running:"live",pending:"idle",skipped:"idle"})[t.status]||"idle"}">${ST[t.status]||esc(t.status)}</span></td></tr>`).join("")

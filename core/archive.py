@@ -21,13 +21,18 @@
         min_pack_kb: 4             # 小于 N KB 不打包（小文本打包反而更大）
         evict_requires_commit: true  # 淘汰前要求包已在 git 提交里（本地对象库可恢复）
 
-安全边界（2026-12 经 L1 审查修正）：
+安全边界（2026-12 经 L1 审查修正；V0.2.1 补强"残留清理前校验"）：
   - 只处理 archive/<4 位年份>/<run_id>/ 与 <run_id>.tar.gz 两种结构，别的一律不碰
-  - 打包事务顺序：写 .tmp → **逐成员解压核对字节数** → 原子 rename → 写旁挂 → 记账 → 才删目录；
-    目录删不干净时**保留包与账本**（下次只清理残留目录，不重打包覆盖完整包）
+  - 打包事务顺序：写 .tmp → **逐成员解压核对字节数 + 逐文件内容哈希** → 原子 rename →
+    写旁挂 → 记账 → 再比对目录与包的逐文件哈希 → 才删目录；目录删不干净时**保留包与账本**
+    （下次只清理残留目录，不重打包覆盖完整包）
+  - 清理残留目录前必须重新验证：账本字段齐全、包 sha256 与账本一致、包内成员数与字节数一致、
+    残留目录里的**每个文件都在包内且内容哈希相同**；否则不删，写 _manifest.json 的
+    `cleanup_blocked` 并进治理日志（人工处理）
   - restore 先在临时目录里按「成员必须在 <run_id>/ 下、且必须是普通文件/目录」校验并解包，
     校验通过才替换目标；--force 时先把旧目录改名保留，不直接删
-  - 互斥用操作系统持有的文件锁（Windows: msvcrt.locking / POSIX: flock），进程被杀由内核释放
+  - 归档 / 备份 / 恢复共用同一把操作系统文件锁（Windows: msvcrt.locking / POSIX: flock），
+    进程被杀由内核释放；备份脚本调 govern() 时也走这把锁
 """
 from __future__ import annotations
 
@@ -412,6 +417,20 @@ def _pack_run(root: str, run: dict, manifest: dict) -> dict:
     save_manifest(root, manifest)
 
     # 4) 最后删原目录；删不干净就保留包与账本，下次只清残留
+    #    删前再核对一次逐文件内容哈希：打包与删除之间若有人写入，这些内容不在包里。
+    try:
+        packed = _tar_member_hashes(tar_path)
+    except (OSError, tarfile.TarError, EOFError):
+        packed = None
+    on_disk = _dir_hashes(path, rid)
+    unsafe = (packed is None or on_disk is None
+              or bool(sorted(k for k in on_disk if k not in packed))
+              or any(on_disk[k][0] != packed[k][0] for k in on_disk if k in packed))
+    if unsafe:
+        _log(root, f"PACK-KEEP {year}/{rid} 打包后目录内容变化，保留目录与包（转人工核对）")
+        return {"action": "partial", "run_id": rid, "raw_bytes": src_bytes,
+                "tar_bytes": tar_bytes, "leftover": len(on_disk or {}),
+                "reason": "打包后目录内容变化，未删除原目录"}
     shutil.rmtree(path, ignore_errors=True)
     leftover = _scan(path)[0] if os.path.isdir(path) else 0
     if leftover:
@@ -446,6 +465,104 @@ def _remove_dir(path: str) -> int:
     """再删一次残留目录，返回剩余文件数。"""
     shutil.rmtree(path, ignore_errors=True)
     return _scan(path)[0] if os.path.isdir(path) else 0
+
+
+def _dir_hashes(path: str, prefix: str) -> dict | None:
+    """残留目录的 {包内成员名: (sha256, bytes)}；读不动返回 None（→ 禁止删除）。"""
+    out = {}
+    for dp, _dn, fn in os.walk(path):
+        for f in fn:
+            full = os.path.join(dp, f)
+            rel = os.path.relpath(full, path).replace(os.sep, "/")
+            try:
+                out[f"{prefix}/{rel}"] = (_sha256(full), os.path.getsize(full))
+            except OSError:
+                return None
+    return out
+
+
+def _tar_member_hashes(tar_path: str) -> dict:
+    """逐个成员真读出内容并算 sha256（不只看名字）；非常规成员直接报错。"""
+    out = {}
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for m in tf:
+            if m.isdir():
+                continue
+            if not m.isfile():
+                raise tarfile.TarError(f"非常规成员 {m.name}")
+            f = tf.extractfile(m)
+            if f is None:
+                raise tarfile.TarError(f"成员不可读 {m.name}")
+            h = hashlib.sha256()
+            while True:
+                chunk = f.read(MB)
+                if not chunk:
+                    break
+                h.update(chunk)
+            out[m.name.replace("\\", "/")] = (h.hexdigest(), m.size)
+    return out
+
+
+def _cleanup_residual(root: str, run: dict, ent: dict) -> dict:
+    """删除"已打包但目录还在"的残留目录 —— **先证明它已被完整、一致地打包**。
+
+    历史实现（P0-04）只判断 `status == packed` 且包文件存在，就 `rmtree` 残留目录。
+    两个真实风险：
+      1. 包被外部重打/截断/替换后，账本里的 sha256 与盘上的包已不一致，删掉目录等于
+         删掉唯一完好载荷；
+      2. 目录在打包之后又写进了新文件（或文件被改），这些内容根本不在包里，删了就丢。
+    因此这里逐项核对：账本字段 → 包 sha256 → 包内成员 → 残留目录逐文件内容哈希；
+    任何一项对不上都**不删**，把异常写进账本与治理日志，转人工处理。
+    """
+    year, rid, path = run["year"], run["run_id"], run["path"]
+    tar_path = os.path.join(root, year, rid + PACK_SUFFIX)
+
+    def block(reason: str, detail: dict | None = None) -> dict:
+        ent.update({"cleanup_blocked": {"at": datetime.now().isoformat(timespec="seconds"),
+                                        "reason": reason}})
+        entry = {"action": "cleanup-blocked", "run_id": rid, "reason": reason}
+        if detail:
+            entry["detail"] = detail
+        _log(root, f"CLEANUP-BLOCKED {year}/{rid} {reason}")
+        return entry
+
+    if not os.path.isfile(tar_path):
+        return block("包文件缺失，拒绝删除残留目录")
+    want_sha = ent.get("sha256")
+    if not want_sha or not ent.get("files") or ent.get("raw_bytes") is None:
+        return block("账本缺少 sha256/files/raw_bytes，无法确认可恢复")
+    if ent.get("tar") and ent["tar"] != f"{year}/{rid}{PACK_SUFFIX}":
+        return block(f"账本 tar 路径与实际不符（{ent.get('tar')}）")
+    got_sha = _sha256(tar_path)
+    if got_sha != want_sha:
+        return block("包 sha256 与账本不一致（包可能被截断或替换）")
+
+    try:
+        members = _tar_member_hashes(tar_path)
+    except (OSError, tarfile.TarError, EOFError) as e:
+        return block(f"包不可完整读取：{type(e).__name__}: {e}")
+    if len(members) != int(ent["files"]):
+        return block(f"包内成员数 {len(members)} 与账本 {ent['files']} 不一致")
+    if sum(size for _h, size in members.values()) != int(ent["raw_bytes"]):
+        return block("包内字节数与账本 raw_bytes 不一致")
+
+    residual = _dir_hashes(path, rid)
+    if residual is None:
+        return block("残留目录不可完整读取")
+    extra = sorted(k for k in residual if k not in members)
+    changed = sorted(k for k in residual
+                     if k in members and residual[k][0] != members[k][0])
+    if extra or changed:
+        return block("残留目录含包外内容（打包后被新增或修改），拒绝删除",
+                     {"new": extra[:20], "modified": changed[:20]})
+
+    leftover = _remove_dir(path)
+    if leftover:
+        _log(root, f"CLEANUP-PARTIAL {year}/{rid} 仍有 {leftover} 个文件未删掉")
+        return {"action": "cleanup-partial", "run_id": rid, "leftover": leftover}
+    ent.pop("cleanup_blocked", None)
+    _log(root, f"CLEANUP {year}/{rid} 残留已核对（{len(residual)} 文件 / sha256 一致）后删除")
+    return {"action": "cleanup", "run_id": rid, "leftover": 0, "checked_files": len(residual)}
 
 
 # ---------------------------------------------------------------- 治理
@@ -494,12 +611,16 @@ def govern(cfg, apply: bool = False, now: float | None = None) -> dict:
                 ent = manifest.get(rid) or {}
                 status = ent.get("status")
                 tar_path = os.path.join(root, run["year"], rid + PACK_SUFFIX)
-                # 上次已打包但目录残留 → 只清残留，绝不重打包覆盖已有的完整包
+                # 上次已打包但目录残留 → 只清残留（P0-04：先逐项核对，绝不再无条件删除）
                 if status == "packed" and os.path.isfile(tar_path):
-                    leftover = _remove_dir(run["path"])
-                    act = {"action": "cleanup", "run_id": rid, "leftover": leftover}
+                    act = _cleanup_residual(root, run, ent)
+                    manifest[rid] = ent
+                    save_manifest(root, manifest)
                     res["actions"].append(act)
-                    _log(root, f"CLEANUP {run['year']}/{rid} 残留 {leftover} 个文件")
+                    if act["action"] in ("cleanup-blocked", "cleanup-partial"):
+                        res["warnings"].append(
+                            f"{run['year']}/{rid} 残留目录未清理（{act.get('reason') or '未删干净'}），"
+                            f"已记录并转人工处理")
                     continue
                 # 有包但账本没记录/状态不明（外部干预、半途崩溃）→ 不动，交给人看
                 if os.path.isfile(tar_path) and status not in ("packed", "restored"):

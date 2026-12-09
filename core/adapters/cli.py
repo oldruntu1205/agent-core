@@ -1,6 +1,10 @@
-import asyncio, os, shutil, time
+import os
+import shutil
+
 from .base import Adapter
 from core.models import Task, Result
+from core.supervisor import ProcessSupervisor
+
 
 class CLIAdapter(Adapter):
     """通用无头 CLI 适配器：Codex / OpenClaw / Hermes 等都可复用
@@ -9,7 +13,16 @@ class CLIAdapter(Adapter):
     （实测三行标记只回第一行）。凡是命令支持从 stdin 读 prompt 的，配置里写
       prompt_via: stdin
     并把 {prompt} 从 cmd 里去掉（codex 用末尾的 "-" 表示读 stdin）。
+
+    进程生命周期（P1-07）：统一交给 ProcessSupervisor —— 独立进程组 + Job Object，
+    超时/取消时回收**整棵进程树**。历史实现只 `proc.kill()`，被杀的往往只是
+    `codebuddy.cmd` 这层壳，真正的 node 孙进程还在跑并继续写文件。
     """
+
+    def __init__(self, name, cfg):
+        super().__init__(name, cfg)
+        self.supervisor = ProcessSupervisor()
+
     async def health(self) -> bool:
         return shutil.which(self.cfg["cmd"][0]) is not None
 
@@ -24,16 +37,11 @@ class CLIAdapter(Adapter):
             feed = None
         cmd[0] = shutil.which(cmd[0]) or cmd[0]      # Windows 下解析 codebuddy.cmd 等
         cwd = os.path.expanduser(self.cfg.get("workdir", "~"))
-        t0 = time.time()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=cwd,
-            stdin=asyncio.subprocess.PIPE if feed else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(feed), self.timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            return Result(task.id, self.name, False, "", time.time() - t0, "timeout")
-        ok = proc.returncode == 0
-        return Result(task.id, self.name, ok, out.decode(errors="ignore"),
-                      time.time() - t0, None if ok else err.decode(errors="ignore")[-2000:])
+        rec = await self.supervisor.run(cmd, cwd=cwd, stdin_data=feed, timeout=self.timeout,
+                                        label=f"cli:{self.name}")
+        if rec.timed_out:
+            return Result(task.id, self.name, False, "", rec.seconds,
+                          f"timeout（进程树已回收: {rec.tree_reaped or 'n/a'}）")
+        ok = rec.exit == 0
+        return Result(task.id, self.name, ok, rec.text(), rec.seconds,
+                      None if ok else rec.err_text()[-2000:])

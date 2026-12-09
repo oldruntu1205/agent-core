@@ -1,12 +1,20 @@
-import time
-from datetime import datetime
+import asyncio
 from .base import Adapter
 from core.models import Task, Result
 from core.usage import UsageTracker, BudgetExceeded
 
 
 class Metered(Adapter):
-    """包在任意 adapter 外面：调用前查预算，调用后记账。路由、规划、汇总的调用也都会经过这里"""
+    """包在任意 adapter 外面：**原子预占**预算 → 调用 → 结算 / 失败释放。
+
+    顺序（P1-02）：
+        RESERVE  在 tracker 的锁内检查"已用 + 在途预占"，通过则占住上界额度
+        EXECUTE  真正调用内层执行器
+        SETTLE   成功/失败都按**实际**用量记账（失败也可能已经产生 token 费用）
+        RELEASE  调用抛异常 / 被取消时释放预占（没有发生费用，不能占着额度）
+
+    路由、规划、汇总的调用也都经过这里，所以一次任务的每一次模型调用都受同一份预算约束。
+    """
 
     def __init__(self, inner: Adapter, tracker: UsageTracker):
         super().__init__(inner.name, inner.cfg)
@@ -22,12 +30,19 @@ class Metered(Adapter):
         await self.inner.close()
 
     async def run(self, task: Task, context: str = "") -> Result:
+        started = self.tracker.now()
         try:
-            self.tracker.check(self.name)
+            token = await self.tracker.reserve(self.name, purpose=task.purpose)
         except BudgetExceeded as e:
             return Result(task.id, self.name, False, "", 0.0, f"budget_exceeded: {e}")
-        started = self.tracker.now()
-        r = await self.inner.run(task, context)
-        await self.tracker.record(task=task, result=r, started=started,
+        try:
+            r = await self.inner.run(task, context)
+        except asyncio.CancelledError:
+            await self.tracker.release(token)
+            raise
+        except BaseException:
+            await self.tracker.release(token)
+            raise
+        await self.tracker.settle(token, task=task, result=r, started=started,
                                   prompt_text=(context or "") + task.prompt)
         return r

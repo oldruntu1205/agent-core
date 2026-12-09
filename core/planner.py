@@ -12,7 +12,9 @@ Plan JSON 格式（由 planner LLM 生成）:
 import asyncio, json, logging, re
 from dataclasses import dataclass, field
 from datetime import datetime
+from core.context_policy import ContextPolicy
 from core.models import Task, Result
+from core.plan_validator import PlanValidationError, validate_plan
 
 log = logging.getLogger("planner")
 
@@ -86,41 +88,25 @@ class Plan:
 
 
 def parse_plan(goal: str, text: str, known: set[str], max_n: int) -> Plan:
-    """解析并校验 planner 输出：id 唯一、依赖存在、无环、数量上限"""
+    """解析并校验 planner 输出：统一走 PlanValidator（Schema/数量/ID/依赖/环）。"""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         raise PlanError("planner 没有输出 JSON")
-    data = json.loads(m.group(0))
-    raw = data.get("subtasks") or []
-    if not raw:
-        raise PlanError("subtasks 为空")
-    if len(raw) > max_n:
-        raise PlanError(f"子任务过多: {len(raw)} > {max_n}")
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError as e:
+        raise PlanError(f"planner JSON 无法解析: {e}") from e
+    if not isinstance(data, dict):
+        raise PlanError("planner 输出不是对象")
+    try:
+        norm = validate_plan(data, max_n=max_n, source="planner")
+    except PlanValidationError as e:
+        raise PlanError(str(e)) from e
     subs: dict[str, SubTask] = {}
-    for i, s in enumerate(raw):
-        sid = str(s.get("id") or f"t{i+1}")
-        if sid in subs:
-            raise PlanError(f"重复 id: {sid}")
+    for s in norm["subtasks"]:
         h = s.get("harness")
-        subs[sid] = SubTask(sid, s["prompt"], h if h in known else None, [str(d) for d in s.get("deps", [])])
-    for s in subs.values():
-        missing = [d for d in s.deps if d not in subs]
-        if missing:
-            raise PlanError(f"{s.id} 依赖不存在: {missing}")
-    # 环检测（Kahn 拓扑排序）
-    indeg = {k: len(v.deps) for k, v in subs.items()}
-    queue = [k for k, n in indeg.items() if n == 0]
-    seen = 0
-    while queue:
-        k = queue.pop(); seen += 1
-        for v in subs.values():
-            if k in v.deps:
-                indeg[v.id] -= 1
-                if indeg[v.id] == 0:
-                    queue.append(v.id)
-    if seen != len(subs):
-        raise PlanError("依赖存在环")
-    return Plan(goal, subs, data.get("merge") or "整合所有子任务结果")
+        subs[s["id"]] = SubTask(s["id"], s["prompt"], h if h in known else None, s["deps"])
+    return Plan(goal, subs, str(data.get("merge") or "整合所有子任务结果"))
 
 
 class Planner:
@@ -128,13 +114,21 @@ class Planner:
         self.o = orch
         self.max_n, self.dep_chars = max_subtasks, dep_chars
         self.sem = asyncio.Semaphore(max_parallel)
+        self.policy = getattr(orch, "policy", None) or ContextPolicy()
+
+    async def _judge_call(self, name: str, task: Task) -> Result:
+        """规划/汇总的模型调用必须走编排层的并发限制（P2-09：原先直接 judge.run 绕过）。"""
+        call = getattr(self.o, "call_direct", None)
+        if call is not None:
+            return await call(name, task)
+        return await self.o.adapters[name].run(task)
 
     async def make_plan(self, goal: str) -> Plan:
-        judge = self.o.adapters[self.o.router.cfg["default"]]
+        default = self.o.router.cfg["default"]
         menu = json.dumps({n: a.tags for n, a in self.o.adapters.items()}, ensure_ascii=False)
         q = Task(purpose="plan", prompt=fill(PLANNER_PROMPT, max_n=self.max_n, menu=menu, task=goal))
         for attempt in range(2):
-            r = await judge.run(q)
+            r = await self._judge_call(default, q)
             try:
                 return parse_plan(goal, r.output, set(self.o.adapters), self.max_n)
             except (PlanError, json.JSONDecodeError, KeyError) as e:
@@ -143,10 +137,25 @@ class Planner:
         log.warning("拆解失败，退化为单任务")
         return Plan(goal, {"t1": SubTask("t1", goal)}, "直接输出结果")
 
-    def _with_deps(self, s: SubTask, plan: Plan) -> str:
+    async def _resolve_harness(self, s: SubTask) -> str:
+        """执行前把执行器定下来：既避免"同一任务路由两次"（重复计费），
+        也让依赖结果的跨信任域过滤知道**消费者是谁**（P0-01）。"""
+        if s.harness in self.o.adapters:
+            return s.harness
+        picked = await self.o.router.pick(Task(prompt=s.prompt))
+        return picked
+
+    def _with_deps(self, s: SubTask, plan: Plan, harness: str) -> str:
         if not s.deps:
             return s.prompt
-        parts = [f"## 前置任务 {d} 的结果\n{plan.subtasks[d].result.output[:self.dep_chars]}" for d in s.deps]
+        pol = self.policy
+        parts = []
+        for d in s.deps:
+            dep = plan.subtasks[d].result
+            text = (dep.output or "")[:self.dep_chars] if dep else ""
+            lvl = pol.classify_result(dep) if dep else "internal"
+            text = pol.filter_text(text, lvl, harness, f"前置任务 {d} 的结果", derived=True)
+            parts.append(f"## 前置任务 {d} 的结果\n{text}")
         return "\n\n".join(parts) + f"\n\n## 你的任务\n{s.prompt}"
 
     async def _run_sub(self, s: SubTask, plan: Plan, done: dict[str, asyncio.Event]):
@@ -160,9 +169,12 @@ class Planner:
             async with self.sem:
                 s.status = "running"
                 await self._save(plan)
-                log.info(f"[{plan.id}/{s.id}] ▶ {s.harness or 'auto'}: {s.prompt[:40]}")
-                s.result = await self.o._run_one(Task(prompt=self._with_deps(s, plan), harness=s.harness))
-                s.harness = s.result.harness
+                harness = await self._resolve_harness(s)
+                s.harness = harness
+                log.info(f"[{plan.id}/{s.id}] ▶ {harness}: {s.prompt[:40]}")
+                s.result = await self.o._run_one(
+                    Task(prompt=self._with_deps(s, plan, harness), harness=harness))
+                s.harness = s.result.harness or harness
                 s.status = "done" if s.result.ok else "failed"
                 log.info(f"[{plan.id}/{s.id}] {'✅' if s.result.ok else '❌'} {s.result.seconds:.1f}s")
         finally:
@@ -183,11 +195,17 @@ class Planner:
         if len(subs) == 1 and subs[0].result:
             plan.final = subs[0].result
         else:
+            consumer = self.o.router.cfg["default"]
             parts = "\n\n".join(
                 f"### {s.id}（{s.harness or '-'}，{s.status}）\n{s.prompt}\n\n"
-                f"{(s.result.output if s.result and s.result.ok else (s.result.error if s.result else '未执行'))[:self.dep_chars]}"
+                + self.policy.filter_text(
+                    (s.result.output if s.result and s.result.ok
+                     else (s.result.error if s.result else "未执行"))[:self.dep_chars],
+                    self.policy.classify_result(s.result) if s.result else "internal",
+                    consumer, f"子任务 {s.id} 产出", derived=True)
                 for s in subs)
-            judge = self.o.adapters[self.o.router.cfg["default"]]
-            plan.final = await judge.run(Task(purpose="merge", prompt=fill(MERGE_PROMPT, task=goal, merge=plan.merge, parts=parts)))
+            plan.final = await self._judge_call(
+                consumer, Task(purpose="merge", prompt=fill(MERGE_PROMPT, task=goal,
+                                                             merge=plan.merge, parts=parts)))
         await self._save(plan)
         return plan

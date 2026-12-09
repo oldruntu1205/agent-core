@@ -12,6 +12,7 @@ from datetime import datetime, date, timedelta
 from pathlib import Path
 import httpx, yaml
 from core.models import Task, Result
+from core.context_policy import ContextPolicy, rank as rank_level
 from core.embeddings import Embedder, FactIndex, fact_text
 
 log = logging.getLogger("vault")
@@ -104,13 +105,14 @@ def now_iso() -> str:
 
 
 class Vault:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, policy: ContextPolicy | None = None):
         self.cfg = cfg
         self.mode = cfg.get("mode", "fs")
         self.root = Path(os.path.expanduser(cfg["path"]))
         self.budget = cfg.get("context_budget", 6000)
         self.top_k = cfg.get("facts_top_k", 8)
         self.auto_merge = cfg.get("auto_merge_confidence")   # None = 全部人工审核
+        self.policy = policy or ContextPolicy(legacy_inject=cfg.get("inject") or {})
         rc = cfg.get("retrieval") or {}
         self.min_sim = rc.get("min_similarity", 0.45)         # 余弦相似度低于它不算相关
         self.alpha = rc.get("vector_weight", 0.7)             # 混合得分里向量的权重，其余给关键词
@@ -235,8 +237,9 @@ class Vault:
 
     async def rank_facts(self, task: Task, top_k: int | None = None,
                          allowed_tags: set | None = None) -> list[dict]:
-        """返回排序后的候选，每项含 key / text / kw / sim / score，便于调试。
-        allowed_tags 非 None 时只保留带其中任意标签的事实（注入敏感度控制）。"""
+        """返回排序后的候选，每项含 key / text / kk / sim / score / level，便于调试。
+        allowed_tags 非 None 时只保留带其中任意标签的事实（旧的标签级过滤，保留兼容）；
+        跨信任域的过滤已统一交给 ContextPolicy（按 `level` 判定）。"""
         facts = await self._facts()
         if allowed_tags is not None:
             facts = [(m, b) for m, b in facts
@@ -250,7 +253,8 @@ class Vault:
         for meta, body in facts:
             kw = self._score(task, meta)
             sim = sims.get(meta["key"]) if sims else None
-            is_global = "global" in {str(t).lower() for t in meta.get("tags") or []}
+            tags = [str(t).lower() for t in meta.get("tags") or []]
+            is_global = "global" in tags
             if sims is None:                                # 向量不可用：与旧版行为一致
                 if kw <= 0:
                     continue
@@ -266,39 +270,66 @@ class Vault:
                     sim_part = max(sim, 0.0)
                 score = self.alpha * sim_part + (1 - self.alpha) * min(kw / 8, 1.0) + (1.0 if is_global else 0.0)
             rows.append({"key": meta["key"], "text": body, "kw": kw, "sim": sim, "score": score,
-                         "global": is_global})
+                         "global": is_global, "tags": tags,
+                         "level": self.policy.classify_fact(meta)})
         rows.sort(key=lambda r: -r["score"])
         return rows[:top_k or self.top_k]
 
-    async def build_context(self, task: Task, harness: str | None = None) -> str:
-        """拼注入上下文。harness 用于敏感度控制：
-        受限执行器（会把内容发给第三方模型的）只拿 public 标签的 facts，且不给用户画像。"""
-        pol = self.cfg.get("inject") or {}
-        restricted = bool(harness) and harness in (pol.get("restricted_harnesses") or [])
-        allowed = ({str(t).lower() for t in (pol.get("restricted_tags") or ["public"])}
-                   if restricted else None)
-        parts = []
-        if not restricted or pol.get("restricted_profile"):
-            _, prof = await self.read_note("shared/profile.md")
-            if prof.strip():
-                parts.append("## 用户画像\n" + prof.strip())
+    async def build_context_with_meta(self, task: Task, harness: str | None = None) -> tuple[str, str]:
+        """拼注入上下文，返回 `(文本, 该文本的最高敏感级别)`。
+
+        每个来源都独立过 ContextPolicy（用户画像 / 项目笔记 / facts / 显式笔记），
+        **未知敏感度按最高级拒绝**。返回的级别让上游知道"这次注入把哪些级别的数据
+        放进了 prompt"，从而能对下游派生载荷（依赖结果、审计材料）继续做同样的判定。
+        """
+        pol = self.policy
+        parts: list[tuple[str, str, str]] = []      # (label, level, text)
+
+        async def gate(rel: str, title: str) -> None:
+            meta, body = await self.read_note(rel)
+            if not body.strip():
+                return
+            lvl = pol.classify_note(rel, meta)
+            ok = pol.allows_note(harness, rel, lvl)
+            pol.note(harness, rel, lvl, ok,
+                     "敏感度未知→拒绝" if lvl == "secret" else "")
+            if ok:
+                parts.append((rel, lvl, title + "\n" + body.strip()))
+
+        await gate("shared/profile.md", "## 用户画像")
         if task.project:
-            _, idx = await self.read_note(f"projects/{task.project}/index.md")
-            if idx.strip():
-                parts.append(f"## 项目 {task.project}\n" + idx.strip())
-        facts = [f"- [{r['key']}] {r['text'].strip()}"
-                 for r in await self.rank_facts(task, allowed_tags=allowed)]
-        if facts:
-            parts.append("## 相关事实\n" + "\n".join(facts))
-        if not restricted:                       # 显式指定的笔记可能含私密内容，不给受限执行器
-            for n in task.context_notes:
-                _, body = await self.read_note(n)
-                if body.strip():
-                    parts.append(f"## 参考笔记 {n}\n" + body.strip())
-        ctx = "\n\n".join(parts)
+            await gate(f"projects/{task.project}/index.md", f"## 项目 {task.project}")
+
+        fact_lines, fact_level = [], "public"
+        for r in await self.rank_facts(task):
+            rel = f"shared/facts/{r['key']}.md"
+            lvl = r.get("level") or pol.classify_fact({"key": r["key"], "tags": r.get("tags") or []})
+            ok = pol.allows_note(harness, rel, lvl)
+            pol.note(harness, rel, lvl, ok, "fact")
+            if not ok:
+                continue
+            fact_lines.append(f"- [{r['key']}] {r['text'].strip()}")
+            if rank_level(lvl) > rank_level(fact_level):
+                fact_level = lvl
+        if fact_lines:
+            parts.append(("facts", fact_level, "## 相关事实\n" + "\n".join(fact_lines)))
+
+        for n in task.context_notes:
+            await gate(n, f"## 参考笔记 {n}")
+
+        top = "public"
+        for _label, lvl, _text in parts:
+            if rank_level(lvl) > rank_level(top):
+                top = lvl
+        ctx = "\n\n".join(text for _label, _lvl, text in parts)
         if len(ctx) > self.budget:
             ctx = ctx[:self.budget] + "\n…（上下文已截断）"
-        return (ctx + "\n\n" if ctx else "") + MEMORY_GUIDE
+        return (ctx + "\n\n" if ctx else "") + MEMORY_GUIDE, top
+
+    async def build_context(self, task: Task, harness: str | None = None) -> str:
+        """兼容旧调用：只要文本。"""
+        ctx, _level = await self.build_context_with_meta(task, harness=harness)
+        return ctx
 
     # ---------------- 结果落盘 ----------------
     async def save_result(self, task: Task, r: Result) -> str:

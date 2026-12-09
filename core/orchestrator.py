@@ -5,6 +5,8 @@ from core.adapters import build, Metered
 from core.usage import UsageTracker
 from core.router import Router
 from core.vault import Vault
+from core.context_policy import ContextPolicy
+from core.supervisor import ProcessSupervisor
 from core.models import Task, Result
 
 log = logging.getLogger("core")
@@ -41,11 +43,21 @@ def load_config(path="config.yaml") -> dict:
 
 class Orchestrator:
     def __init__(self, cfg: dict, workers: int = 3, retries: int = 1, max_jobs: int = 500):
-        self.usage = UsageTracker(cfg.get("usage", {}), cfg["harnesses"])
+        self.cfg = cfg
+        harness_cfgs = cfg["harnesses"]
+        self.usage = UsageTracker(cfg.get("usage", {}), harness_cfgs)
+        # 统一数据分级/信任域（P0-01）：Vault / Planner / Team 共用这一份
+        self.policy = ContextPolicy(cfg.get("context_policy"),
+                                   legacy_inject=(cfg.get("vault") or {}).get("inject") or {},
+                                   harness_types={n: c.get("type") for n, c in harness_cfgs.items()})
+        self.supervisor = ProcessSupervisor()      # 进程树回收（P1-07），adapter/team 共用
         self.adapters = {n: Metered(build(n, c), self.usage)
-                         for n, c in cfg["harnesses"].items() if c.get("enabled")}
-        self.router = Router(self.adapters, cfg["router"])
-        self.vault = Vault(cfg["vault"])
+                         for n, c in harness_cfgs.items() if c.get("enabled")}
+        for a in self.adapters.values():           # 让 CLI/ACP 适配器用同一个监督者
+            if hasattr(a.inner, "supervisor"):
+                a.inner.supervisor = self.supervisor
+        self.router = Router(self.adapters, cfg["router"], call=self._call)
+        self.vault = Vault(cfg["vault"], policy=self.policy)
         self.queue: asyncio.Queue[Task] = asyncio.Queue()
         self.workers, self.retries = workers, retries
         self.results: dict[str, Result] = {}
@@ -55,15 +67,21 @@ class Orchestrator:
         self.health: dict[str, bool] = {}
         # 每个 harness 的并发上限（如 codex 同时只跑 1 个，避免改同一仓库冲突）
         self.limits = {n: asyncio.Semaphore(c.get("max_concurrency", 2))
-                       for n, c in cfg["harnesses"].items() if c.get("enabled")}
+                       for n, c in harness_cfgs.items() if c.get("enabled")}
+        self._bg: set = set()                    # 后台 worker task，close 时要收
 
     async def _call(self, name: str, task: Task, ctx: str) -> Result:
+        """所有"调模型"的路径都必须经过这里：受 harness 并发上限约束（P2-09）。"""
         async with self.limits[name]:
             self.running[name] += 1
             try:
                 return await self.adapters[name].run(task, ctx)
             finally:
                 self.running[name] -= 1
+
+    async def call_direct(self, name: str, task: Task, ctx: str = "") -> Result:
+        """给 Router/Planner 用的公开入口（不再直接绕过并发限制去跑 adapter）。"""
+        return await self._call(name, task, ctx)
 
     def _job(self, task: Task, source: str) -> dict:
         j = self.jobs.get(task.id)
@@ -98,7 +116,9 @@ class Orchestrator:
     async def _execute(self, task: Task, j: dict) -> Result:
         name = await self.router.pick(task)
         j["harness"] = name
-        ctx = await self.vault.build_context(task, harness=name)
+        # 上下文按"消费者"构建一次；**切换执行器时必须重建**（P0-01：Fallback 复用原上下文
+        # 曾经把用户画像/私有记忆整份送给受限执行器）
+        ctx, level = await self.vault.build_context_with_meta(task, harness=name)
         r = None
         for attempt in range(self.retries + 1):
             log.info(f"[{task.id}] → {name} (try {attempt+1})")
@@ -106,11 +126,29 @@ class Orchestrator:
             if r.ok or (r.error or "").startswith("budget_exceeded"):
                 break
         if not r.ok and name != self.router.cfg["default"]:      # 失败兜底
-            log.warning(f"[{task.id}] {name} 失败，回退 default")
-            r = await self._call(self.router.cfg["default"], task, ctx)
+            fb = self.router.cfg["default"]
+            log.warning(f"[{task.id}] {name} 失败，回退 {fb}（上下文按 {fb} 的信任域重建）")
+            ctx, level = await self.vault.build_context_with_meta(task, harness=fb)
+            j["harness"] = fb                                    # 实际执行器身份（P1-01）
+            r = await self._call(fb, task, ctx)
+        r.context_level = level                                  # 供下游派生载荷定级
+        j["harness"] = r.harness or j.get("harness")
         await self.vault.save_result(task, r)
         self.results[task.id] = r
+        self._trim_results()
         return r
+
+    def _trim_results(self, keep: int | None = None):
+        """results 只保留最近 N 条（P2-07）：修掉"内存只增不减"，但不碰从未完成的记录。"""
+        keep = keep or self.max_jobs
+        if len(self.results) <= keep:
+            return
+        alive = {j["id"] for j in self.jobs.values() if j.get("status") in ("queued", "running")}
+        for tid in list(self.results):
+            if len(self.results) <= keep:
+                break
+            if tid not in alive:
+                self.results.pop(tid, None)
 
     async def _worker(self):
         while True:
@@ -127,12 +165,23 @@ class Orchestrator:
             self.health[n] = await a.health()
             log.info(f"{n}: {'OK' if self.health[n] else 'NOT FOUND'}")
         for _ in range(self.workers):
-            asyncio.create_task(self._worker())
+            t = asyncio.create_task(self._worker())
+            self._bg.add(t)
+            t.add_done_callback(self._bg.discard)
 
     async def close(self):
         try:
             await self.vault.write("_system/usage.md", self.usage.to_markdown())
         except Exception as e:
             log.warning(f"用量报表写入失败: {e}")
+        for t in list(self._bg):                 # 先取消 worker（P1-07：别留下悬挂任务）
+            t.cancel()
+        for t in list(self._bg):
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._bg.clear()
+        await self.supervisor.shutdown()         # 再回收可能残留的进程树
         for a in self.adapters.values():
             await a.close()

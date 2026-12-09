@@ -1,0 +1,133 @@
+# Agent Core · 企业生产模式配置基线（V0.2.1）
+#
+# 用途：给"多人 / 对外 / 生产"部署一份**可直接被自检脚本验证**的配置样板。
+#   python -m core.config_guard config.enterprise.example.yaml --mode enterprise   # 必须 0 error
+#
+# 它与个人开发配置的区别（阶段 D 要求）：
+#   D1 不使用 danger-full-access：CLI 执行器一律带沙箱参数（-s workspace-write / read-only）
+#   D2 显式 context_policy.mode=enterprise：http_openai 执行器默认视为"受限信任域"
+#   D3 打开人工审批（security.approval），不可逆操作必须有人确认
+#   D4 控制台只监听回环，由带鉴权的反向代理对外（远程访问不得裸奔）
+#   D5 凭据只从环境变量注入，不写进配置、URL、交付物
+#   D6 审计员是只读执行器（不能写文件、不能跑命令）
+#   D7 无法建立安全边界时不降级：CLI 执行器没有可识别沙箱参数会被 config_guard 判 error
+#
+# 兼容与回退：本文件是**新增**样板，不改动现有的 config.yaml。个人环境继续用
+# `context_policy.mode: personal` 即可保持旧行为；企业模式只是把"默认放行"换成"默认拒绝"。
+
+context_policy:
+  mode: enterprise
+  enterprise_http_restricted: true      # http_openai 会把 prompt 发到第三方 → 自动受限
+  restricted_max: public               # 跨域只允许 public 数据（画像/事实/项目笔记默认 private）
+  restricted_derived_max: internal     # 子任务产出可跨域，但"派生于私有上下文"的产出不行
+  harness_trust:
+    hermes: restricted
+
+security:
+  approval: required                   # 不可逆操作（删除/发布/改权限）必须人工批准
+  console_remote: proxy_only           # 远程访问只经鉴权反代，不直接暴露服务端口
+
+harnesses:
+  code_sandboxed:
+    type: cli
+    enabled: true
+    # 关键：-s workspace-write = 执行器只能改工作区；没有 danger-full-access
+    cmd: [codex, exec, -s, workspace-write, -]
+    prompt_via: stdin
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 1
+    tags: [code, test, refactor]
+    pricing: {billing: subscription}
+
+  code_ro:
+    type: acp                          # 只读代码审阅：能读文件，不能写、不能跑
+    enabled: true
+    cmd: [kiro-cli, acp, --trust-tools=]
+    workdir: ~/projects
+    timeout: 900
+    max_concurrency: 2
+    permission:
+      allow_kinds: [read, search, think]
+      allow_roots: [~/projects]
+      write_roots: []                  # 空的写白名单 = 任何写请求都会被拒
+    tags: [review]
+    pricing: {billing: subscription}
+
+  deepseek:                            # 第三方 API：在 enterprise 模式下自动受限
+    type: http_openai
+    enabled: true
+    base_url: https://api.deepseek.com
+    model: deepseek-flash
+    api_key: ${DEEPSEEK_API_KEY}
+    timeout: 120
+    max_concurrency: 4
+    tags: [batch, summarize]
+    pricing: {model: deepseek-flash, input: 1.0, input_cached: 0.02, output: 4.0}
+
+team:
+  commander: deepseek                  # 规划/汇总：纯文本，便宜
+  auditor: code_ro                     # 审计员必须只读（config_guard D6 会检查）
+  workers:
+    code: [code_sandboxed]
+    text: [deepseek]
+    office: [code_sandboxed]
+    audit: [code_ro]
+  role_fallback:
+    needs_write: code
+    needs_exec: code
+  deliverables_dir: deliverables
+  deliverables_keep: 50
+  max_subtasks: 6
+  audit:
+    max_rework: 1
+    require_evidence: true
+    verify_timeout: 180
+  archive:
+    max_mb: 200
+    compress_after_days: 30
+    evict: false                       # 企业默认不删包；要删必须先确认已进备份仓库
+    evict_requires_commit: true
+  backup:
+    enabled: true
+    remote: ${BACKUP_REMOTE}
+    branch: main
+    max_mb: 500
+
+console:
+  host: 127.0.0.1                      # 只监听回环；对外由带鉴权的反代转发
+  port: 8787
+  token: ${CONSOLE_TOKEN}              # 远程访问必须设置（≥16 位），走 Authorization 头
+  max_plans: 200
+  max_teams: 200
+
+usage:
+  ledger: data/usage.jsonl
+  tz: Asia/Shanghai
+  currency: CNY
+  budget:
+    daily: 200
+    monthly: 3000
+    warn_ratio: 0.8
+    on_exceed: block
+    default_reserve: 0.0
+    per_harness:
+      deepseek: {daily: 100, max_cost_per_call: 0.2}   # 有上界 = 硬预算（并发不超支）
+      code_sandboxed: {daily_calls: 200}
+      code_ro: {daily_calls: 200}
+
+router:
+  default: deepseek
+  llm_fallback: true
+
+vault:
+  mode: fs
+  path: ~/Obsidian/MyVault
+  context_budget: 6000
+  facts_top_k: 8
+  inject:
+    restricted_harnesses: [hermes]
+    restricted_tags: [public]
+    restricted_profile: false
+    # 兼容说明：context_policy 与这里的取值取并集；两处都写不影响结果，
+    # 但企业部署建议只在 context_policy 里维护信任域。

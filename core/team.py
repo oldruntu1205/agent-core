@@ -25,6 +25,11 @@ from datetime import datetime
 from core.models import Task, Result
 from core.planner import fill
 from core.archive import govern
+from core.capability import CapabilityError, CapabilityPolicy, DEFAULT_ROLE_REQ
+from core.context_policy import ContextPolicy
+from core import paths as pathsec
+from core.plan_validator import PlanValidationError, validate_plan
+from core.supervisor import ProcessSupervisor
 
 log = logging.getLogger("team")
 
@@ -138,18 +143,34 @@ DELIVER_PROMPT = """你是团队指挥官，现在向用户交付。
 
 
 # 角色对能力的最低要求：换机器时用来"按能力找替代执行器"
-DEFAULT_ROLE_REQ = {
-    "code":     {"exec": True, "write": True},
-    "text":     {},
-    "office":   {"write": True},
-    "research": {},
-    "shell":    {"exec": True},
-    "audit":    {"exec": False, "write": False},
-}
+# （实现已收敛到 core/capability.py，这里保留同名常量供外部引用）
+DEFAULT_ROLE_REQ = DEFAULT_ROLE_REQ
 
 
 class TeamError(Exception):
     pass
+
+
+# 交付状态机（P1-05）：执行状态 / 质量验收状态 / 产物持久化状态**分开**记录，
+# 只有三者都 ok 才是 DELIVERED，否则是 REVIEW_REQUIRED（允许带缺陷交付，但不算通过验收）
+STATE_PLANNING = "planning"
+STATE_RUNNING = "running"
+STATE_VERIFYING = "verifying"
+STATE_AUDITING = "auditing"
+STATE_REWORK = "rework"
+STATE_REVIEW_REQUIRED = "review_required"
+STATE_DELIVERED = "delivered"
+STATE_FAILED = "failed"
+STATE_CANCELLED = "cancelled"
+
+QUALITY_PENDING = "pending"       # 还没审
+QUALITY_PASS = "pass"
+QUALITY_REJECT = "reject"
+QUALITY_NOT_RUN = "not_audited"   # 审计侧故障，未形成有效结论
+
+ARTIFACT_NONE = "none"
+ARTIFACT_OK = "ok"
+ARTIFACT_FAILED = "failed"
 
 
 @dataclass
@@ -167,6 +188,16 @@ class TeamTask:
     can_exec: bool = False       # 被派到的执行器是否真的有执行能力
     can_write: bool = False      # 被派到的执行器是否能写文件
     verify: list = field(default_factory=list)   # 流水线外部复核结果（系统执行，非模型自述）
+    cost_history: list = field(default_factory=list)   # 被重做覆盖掉的历次花费（P2-02）
+    last_error: str | None = None
+
+    @property
+    def cost_total(self) -> float:
+        return round(sum(self.cost_history) + (self.result.cost if self.result else 0.0), 6)
+
+    @property
+    def verify_failed(self) -> bool:
+        return any(not v.get("ok") for v in self.verify)
 
 
 @dataclass
@@ -177,42 +208,59 @@ class TeamRun:
     deliverable: str = ""
     audit: dict | None = None
     final: str = ""
-    state: str = "planning"      # planning/running/auditing/rework/delivered/failed
+    state: str = STATE_PLANNING   # 见 STATE_* 常量
     id: str = field(default_factory=lambda: Task(prompt="").id)
     cost: float = 0.0
     extra_cost: float = 0.0      # 规划/交付等"团队级"调用的花费（不计在某个子任务上）
     extra_cost_by: dict = field(default_factory=dict)   # {执行器: 团队级花费}
     deliverable_path: str = ""   # 交付物目录（deliverables/<run_id>/）
     created: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    # —— P1-05：三个独立状态 ——
+    quality_state: str = QUALITY_PENDING      # pending/pass/reject/not_audited
+    artifact_state: str = ARTIFACT_NONE       # none/ok/failed
+    audit_history: list = field(default_factory=list)   # 每轮审计（含被覆盖的重做轮）
+    delivery_blockers: list = field(default_factory=list)  # 确定性闸门记录的阻断原因
 
     @property
     def total_cost(self) -> float:
-        c = sum(t.result.cost for t in self.tasks.values() if t.result)
-        return round(c + (self.audit or {}).get("cost", 0.0) + self.extra_cost, 6)
+        c = sum(t.cost_total for t in self.tasks.values())
+        auds = self.audit_history or ([self.audit] if self.audit else [])
+        return round(c + sum(float((a or {}).get("cost") or 0.0) for a in auds)
+                     + self.extra_cost, 6)
+
+    def delivery_state(self) -> str:
+        """由三个状态推出最终交付状态：任一项不达标都不是 DELIVERED。"""
+        if self.state in (STATE_FAILED, STATE_CANCELLED):
+            return self.state
+        if self.quality_state != QUALITY_PASS or self.artifact_state == ARTIFACT_FAILED:
+            return STATE_REVIEW_REQUIRED
+        if self.delivery_blockers:
+            return STATE_REVIEW_REQUIRED
+        return STATE_DELIVERED
 
     def cost_by_role(self) -> dict:
         """按岗位拆成本（更适合回答"这周 code 岗花了多少"）"""
         rows: dict = {}
         for t in self.tasks.values():
-            if t.result and t.result.cost:
-                rows[t.role] = round(rows.get(t.role, 0.0) + t.result.cost, 6)
-        a = self.audit or {}
-        if a.get("harness") and a.get("cost"):
-            rows["audit"] = round(rows.get("audit", 0.0) + a["cost"], 6)
+            if t.cost_total:
+                rows[t.role] = round(rows.get(t.role, 0.0) + t.cost_total, 6)
+        for a in (self.audit_history or ([self.audit] if self.audit else [])):
+            if a and a.get("cost"):
+                rows["audit"] = round(rows.get("audit", 0.0) + a["cost"], 6)
         if self.extra_cost:
             rows["commander"] = round(rows.get("commander", 0.0) + self.extra_cost, 6)
         return rows
 
     def cost_by_harness(self) -> dict:
-        """按执行器/岗位拆成本：子任务 + 审计 + 规划与交付"""
+        """按执行器/岗位拆成本：子任务 + 各轮审计 + 规划与交付"""
         rows: dict = {}
         for t in self.tasks.values():
-            if t.result and t.result.cost:
+            if t.cost_total:
                 key = t.harness or "-"
-                rows[key] = round(rows.get(key, 0.0) + t.result.cost, 6)
-        a = self.audit or {}
-        if a.get("harness") and a.get("cost"):
-            rows[a["harness"]] = round(rows.get(a["harness"], 0.0) + a["cost"], 6)
+                rows[key] = round(rows.get(key, 0.0) + t.cost_total, 6)
+        for a in (self.audit_history or ([self.audit] if self.audit else [])):
+            if a and a.get("harness") and a.get("cost"):
+                rows[a["harness"]] = round(rows.get(a["harness"], 0.0) + a["cost"], 6)
         for name, c in (self.extra_cost_by or {}).items():
             if c:
                 rows[name] = round(rows.get(name, 0.0) + c, 6)
@@ -221,10 +269,14 @@ class TeamRun:
     def to_markdown(self) -> str:
         icon = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌",
                 "skipped": "⏭️", "rework": "♻️"}
-        lines = [f"---\ntype: team_run\nteam_id: {self.id}\nstatus: {self.state}\n"
+        lines = [f"---\ntype: team_run\nteam_id: {self.id}\nstatus: {self.delivery_state()}\n"
+                 f"quality_state: {self.quality_state}\nartifact_state: {self.artifact_state}\n"
                  f"created: {self.created}\nupdated: {datetime.now().isoformat(timespec='seconds')}\n---",
                  f"# 团队交付: {self.goal[:60]}", "",
-                 f"**成本**: ¥{self.total_cost:.4f} · **交付物**: {self.deliverable or '-'}", ""]
+                 f"**成本**: ¥{self.total_cost:.4f} · **交付物**: {self.deliverable or '-'} · "
+                 f"**状态**: {self.delivery_state()}（质量 {self.quality_state} / 产物 {self.artifact_state}）", ""]
+        if self.delivery_blockers:
+            lines += ["## 未达标/阻断项（系统确定性判定）"] + [f"- ⛔ {b}" for b in self.delivery_blockers] + [""]
         lines += ["## 角色分工", "| 状态 | ID | 角色 | 执行器 | 需实证 | 需写文件 | 可执行 | 可写 | 轮次 | 子任务 |",
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for t in self.tasks.values():
@@ -486,23 +538,44 @@ def parse_audit(text: str) -> dict:
     return _parse_audit_lines(t)
 
 
-def _fmt_verify(tasks: dict, limit: int = 700) -> str:
-    """把系统执行的复核结果渲染成审计输入（这是"事实"，不是模型自述）"""
+def _fmt_verify(tasks: dict, limit: int = 700, policy=None, consumer=None) -> str:
+    """把系统执行的复核结果渲染成审计输入（这是"事实"，不是模型自述）
+
+    P0-01：复核尾部可能带出被测试数据/路径里的私有内容，交给受限执行器前按消费者过滤。
+    """
     rows = []
     for t in tasks.values():
+        level = policy.classify_result(t.result) if (policy is not None and t.result) else "internal"
         for v in t.verify:
             state = "通过" if v.get("ok") else "失败"
-            rows.append(f"- [{t.id}] `{v.get('cmd')}` → exit={v.get('exit')}（{state}）{v.get('seconds')}s\n"
-                        f"  输出尾部:\n{v.get('tail', '')[-limit:]}")
+            tail = (v.get("tail") or "")[-limit:]
+            if policy is not None:
+                # 复核输出是**该子任务产出的派生数据**：按产出方的上下文级别过滤，
+                # 而不是一律当 internal（测试输出里可能回显私有记忆）
+                tail = policy.filter_text(tail, level, consumer, f"复核输出 {t.id}", derived=True)
+            counts = ""
+            if v.get("tests_run") is not None:
+                counts = f" tests={v.get('tests_run')} failed={v.get('tests_failed')}"
+            rows.append(f"- [{t.id}] `{v.get('cmd')}` → exit={v.get('exit')}（{state}）"
+                        f"{v.get('seconds')}s{counts}\n  输出尾部:\n{tail}")
     return "\n".join(rows) if rows else "（本次没有触发外部复核：未检测到测试文件，或该任务不需要自验证）"
 
 
-def _fmt_parts(tasks: dict, limit: int = 3000) -> str:
+def _fmt_parts(tasks: dict, limit: int = 3000, policy=None, consumer=None) -> str:
+    """把各任务产出渲染成下游输入（审计材料 / 交付汇总）。
+
+    P0-01：产出的敏感级别由 `Result.context_level` 决定（受信域里注入过私有记忆的产出
+    就是 private），受限消费者只拿得到标记，不会被整段塞进 prompt。
+    """
     out = []
     for t in tasks.values():
         body = (t.result.output if t.result and t.result.ok else
                 (t.result.error if t.result else "未执行")) or ""
-        out.append(f"### {t.id}（角色 {t.role} / {t.harness or '-'} / {t.status}）\n{t.prompt}\n\n产出:\n{body[:limit]}")
+        body = body[:limit]
+        if policy is not None:
+            level = policy.classify_result(t.result) if t.result else "internal"
+            body = policy.filter_text(body, level, consumer, f"子任务 {t.id} 产出", derived=True)
+        out.append(f"### {t.id}（角色 {t.role} / {t.harness or '-'} / {t.status}）\n{t.prompt}\n\n产出:\n{body}")
     return "\n\n".join(out)
 
 
@@ -535,16 +608,23 @@ class TeamRunner:
         self.max_n = int(self.cfg.get("max_subtasks", 6))
         self.max_rework = int((self.cfg.get("audit") or {}).get("max_rework", 1))
         self.sem = asyncio.Semaphore(max_parallel)
+        self.policy = getattr(orch, "policy", None) or ContextPolicy()
+        self.supervisor = getattr(orch, "supervisor", None) or ProcessSupervisor()
+        self.verify_timeout = float((self.cfg.get("audit") or {}).get("verify_timeout", 180))
+        self.caps = CapabilityPolicy(
+            orch.adapters,
+            role_requirements=self.cfg.get("role_requirements") or {},
+            role_fallback=self.cfg.get("role_fallback") or {},
+            workers=self.workers)
         # —— 跨机器自愈：配置里写了但本机没有的执行器，按能力找替代 ——
         self.rebound: dict = {}
-        reqs = {**DEFAULT_ROLE_REQ, **(self.cfg.get("role_requirements") or {})}
         for role, names in list(self.workers.items()):
             avail = [n for n in (names or []) if n in orch.adapters]
             if avail:
                 self.workers[role] = avail
                 continue
-            req = reqs.get(role, {})
-            cand = [n for n in orch.adapters if self._meets(n, req)]
+            req = self.caps.requirement(role)
+            cand = [n for n in orch.adapters if self.caps.meets(n, req)]
             self.workers[role] = cand[:2]
             if cand:
                 self.rebound[role] = {"from": list(names or []), "to": cand[:2]}
@@ -552,105 +632,66 @@ class TeamRunner:
                             role, names, cand[:2])
             else:
                 log.error("角色 %s 没有任何满足能力要求的执行器（要求 %s）", role, req)
+        self.caps.workers = self.workers
 
-        def _fix(slot, who):
+        def _fix(slot, who, *, readonly_required: bool):
             if who in orch.adapters:
                 return who
-            pure = [n for n in orch.adapters
-                    if not self.can_execute(orch.adapters[n]) and not self.can_write(orch.adapters[n])]
-            cand = pure or list(orch.adapters)
+            # 回退也必须守住负向约束：审计员只能是"不能写、不能跑命令"的执行器，
+            # 否则等于吊销了审计独立性（P0-02 验收：审计员只读权限不可通过回退绕过）
+            if readonly_required:
+                cand = self.caps.readonly()
+                if not cand:
+                    raise CapabilityError(
+                        f"team.{slot}={who} 本机不可用，且没有任何只读执行器可替代"
+                        f"（候选 {sorted(orch.adapters)}）")
+            else:
+                cand = self.caps.readonly() or list(orch.adapters)
             if not cand:
                 raise TeamError(f"team.{slot} 未配置，且没有任何可用执行器")
-            log.warning("team.%s=%s 本机不可用 → 改用 %s", slot, who, cand[0])
-            self.rebound[slot] = {"from": [who], "to": [cand[0]]}
+            log.warning("team.%s=%s 本机不可用 → 改用 %s（只读要求=%s）",
+                        slot, who, cand[0], readonly_required)
+            self.rebound[slot] = {"from": [who], "to": [cand[0]], "readonly_required": readonly_required}
             return cand[0]
 
         if not self.commander or not self.auditor:
             raise TeamError("team.commander / team.auditor 未配置")
-        self.commander, self.auditor = _fix("commander", self.commander), _fix("auditor", self.auditor)
-        if self.auditor in orch.adapters and self.can_execute(orch.adapters[self.auditor]):
-            log.warning("team.auditor=%s 具备执行能力：审计员能改文件/跑命令，"
-                        "可能在审计阶段替工人重做（实测过）；建议换成纯文本执行器", self.auditor)
+        self.commander = _fix("commander", self.commander, readonly_required=False)
+        self.auditor = _fix("auditor", self.auditor, readonly_required=True)
+        if self.caps.can_execute(self.auditor) or self.caps.can_write(self.auditor):
+            log.warning("team.auditor=%s 具备写/执行能力：审计员能改文件/跑命令，"
+                        "可能在审计阶段替工人重做（实测过）；建议换成只读执行器", self.auditor)
 
     # ---------- 角色 → 执行器 ----------
     @staticmethod
     def can_execute(adapter) -> bool:
-        """该执行器能否跑命令（决定它能不能自验证）。
-        cli 类：命令本身就能做任何事 → 是；acp 类：看 allow_kinds 里有没有 execute；http：否。"""
-        cfg = getattr(adapter, "cfg", None) or {}
-        typ = cfg.get("type")
-        if typ == "cli":
-            return True
-        if typ == "acp":
-            kinds = set((cfg.get("permission") or {}).get("allow_kinds") or [])
-            return "execute" in kinds
-        return False
+        """该执行器能否跑命令（兼容旧调用点；判定逻辑统一在 core/capability.py）。"""
+        from core.capability import adapter_caps
+        return "exec" in adapter_caps(adapter)
 
     @staticmethod
     def can_write(adapter) -> bool:
-        """该执行器能否落地文件。http 类模型只能吐文本；acp 看 allow_kinds 有没有 edit。"""
-        cfg = getattr(adapter, "cfg", None) or {}
-        typ = cfg.get("type")
-        if typ == "cli":
-            return True
-        if typ == "acp":
-            kinds = set((cfg.get("permission") or {}).get("allow_kinds") or [])
-            return bool({"edit", "write"} & kinds)
-        return False
+        """该执行器能否落地文件（兼容旧调用点）。"""
+        from core.capability import adapter_caps
+        return "write" in adapter_caps(adapter)
 
     def _meets(self, name: str, req: dict) -> bool:
-        a = self.o.adapters[name]
-        if req.get("exec") and not self.can_execute(a):
-            return False
-        if req.get("write") and not self.can_write(a):
-            return False
-        if req.get("exec") is False and self.can_execute(a):
-            return False
-        if req.get("write") is False and self.can_write(a):
-            return False
-        return True
+        return self.caps.meets(name, req)
 
     def _role_names(self, role: str) -> list:
         return [n for n in (self.workers.get(role) or []) if n in self.o.adapters]
 
     def harness_for(self, role: str, needs_exec: bool = False, needs_write: bool = False) -> str:
-        """按角色取执行器。能力不够时：先看 role_fallback 指定的专职岗位，再全量回退。"""
-        def ok(n: str) -> bool:
-            a = self.o.adapters[n]
-            if needs_exec and not self.can_execute(a):
-                return False
-            if needs_write and not self.can_write(a):
-                return False
-            return True
+        """按角色 + 能力要求取执行器；**选不出来就抛 CAPABILITY_UNAVAILABLE**，不硬派。
 
-        def first(names) -> str | None:
-            return next((n for n in names if n in self.o.adapters and ok(n)), None)
-
-        hit = first(self._role_names(role))
-        if hit:
-            return hit
-
-        fb = self.cfg.get("role_fallback") or {}
-        for required, key in ((needs_write, "needs_write"), (needs_exec, "needs_exec")):
-            alt = fb.get(key)
-            if required and alt and alt != role:
-                hit = first(self._role_names(alt))
-                if hit:
-                    log.info("角色 %s 不满足能力要求（执行=%s 写文件=%s），按 role_fallback 改派到 %s/%s",
-                             role, needs_exec, needs_write, alt, hit)
-                    return hit
-
-        global_hit = next((n for n in self.o.adapters if ok(n)), None)
-        if global_hit:
-            log.warning("角色 %s 候选 %s 不满足 执行=%s/写文件=%s，全量回退到 %s",
-                        role, self._role_names(role), needs_exec, needs_write, global_hit)
-            return global_hit
-        names = self._role_names(role)
-        if not names:
-            raise TeamError(f"角色 {role} 没有可用执行器（配置: {self.workers.get(role)}）")
-        log.warning("角色 %s 需要 执行=%s/写文件=%s，但没有任何在职执行器满足；仍派给 %s",
-                    role, needs_exec, needs_write, names[0])
-        return names[0]
+        历史实现最后一步会 `return names[0]`：需要写文件的任务被派给纯文本模型、
+        需要实证的任务被派给不能执行的执行器，然后靠审计打回（P1-01）。
+        """
+        hit, reason = self.caps.select(role, needs_exec=needs_exec, needs_write=needs_write)
+        if reason != "role":
+            log.warning("角色 %s 不满足能力要求（执行=%s 写文件=%s），按 %s 改派到 %s",
+                        role, needs_exec, needs_write, reason, hit)
+        return hit
 
     def roles_menu(self) -> str:
         hints = self.cfg.get("role_hints") or {}
@@ -677,14 +718,12 @@ class TeamRunner:
                 continue
             try:
                 data = parse_plan(r.output)       # JSON 或行式，两种都认
-                subs = data.get("subtasks") or []
-                if not subs:
-                    raise TeamError("subtasks 为空")
-                for s in subs:
-                    s["role"] = s.get("role") or "*"
                 data["acceptance"] = sanitize_acceptance(data.get("acceptance") or [])
-                return data, spent
-            except TeamError as e:
+                # 统一校验（P1-03）：非法 DAG / 非法 ID / 未知角色 / 越界依赖，在启动任何
+                # Worker 之前就拒绝；历史实现要等 _run_task 空等 900 秒才发现前置永远不就绪
+                return validate_plan(data, max_n=self.max_n, known_roles=set(self.workers),
+                                     source="team"), spent
+            except (TeamError, PlanValidationError, CapabilityError) as e:
                 log.warning("计划无效（第 %d 次）: %s", attempt + 1, e)
                 q += ("\n\n上次输出无效（%s）。严格按行式格式重出：\n"
           "SUBTASK: id | role | 任务描述 | deps=无 | exec=yes|no | write=yes|no\n"
@@ -696,29 +735,60 @@ class TeamRunner:
         cfg = getattr(self.o.adapters[harness], "cfg", {}) or {}
         return os.path.expanduser(cfg.get("workdir") or "~")
 
-    async def _verify(self, t: TeamTask, timeout: float = 180) -> None:
-        """外部复核：系统自己执行检测到的测试命令，拿真实退出码。
-        命令来自 detect_verify_cmds()（写死候选），不接受模型生成的任意命令。"""
+    @staticmethod
+    def _verify_env() -> dict:
+        """隔离环境：只保留运行测试必需的环境变量，**剔除一切密钥类变量**。
+
+        这不是 OS 沙箱（边界见 docs/v0.2.1-hardening）：模型的代码仍以当前用户身份运行；
+        这里保证的是"复核进程拿不到 API key/token，也不会被父进程的代理/凭据配置影响"。
+        """
+        keep = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP",
+                "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC", "OS",
+                "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+        env.update({"PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONUTF8": "1"})
+        return env
+
+    @staticmethod
+    def _parse_test_counts(text: str) -> tuple[int | None, int | None]:
+        """从 unittest/pytest 输出里取"实际跑了多少条、失败/错误多少条"（与退出码分开记录）。"""
+        ran = failures = None
+        m = re.search(r"Ran\s+(\d+)\s+tests?", text or "", re.I)
+        if m:
+            ran = int(m.group(1))
+        m = re.search(r"FAILED\s*\(([^)]*)\)", text or "")
+        if m:
+            failures = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", m.group(1)))
+        else:
+            m = re.search(r"(\d+)\s+failed", text or "")
+            if m:
+                failures = int(m.group(1))
+        return ran, failures
+
+    async def _verify(self, t: TeamTask, timeout: float | None = None) -> None:
+        """外部复核：系统自己执行检测到的测试命令，拿真实退出码 + 用例数量 + 报告尾部。
+
+        - 命令来自 `detect_verify_cmds()`（写死候选），不接受模型生成的任意命令
+        - 环境变量白名单化（剔除密钥），并交给 ProcessSupervisor 执行（结束/超时都回收进程树）
+        """
+        timeout = self.verify_timeout if timeout is None else timeout
         wd = self._workdir_of(t.harness)
         for cmd in detect_verify_cmds(wd):
-            t0 = time.time()
-            try:
-                p = await asyncio.create_subprocess_exec(
-                    *cmd, cwd=wd,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-                out, _ = await asyncio.wait_for(p.communicate(), timeout)
-                text = out.decode(errors="ignore")
-                rec = {"cmd": " ".join(cmd), "exit": p.returncode, "ok": p.returncode == 0,
-                       "tail": text[-1200:], "seconds": round(time.time() - t0, 1)}
-            except asyncio.TimeoutError:
-                rec = {"cmd": " ".join(cmd), "exit": None, "ok": False,
-                       "tail": f"超时 {timeout}s", "seconds": timeout}
-            except Exception as e:
-                rec = {"cmd": " ".join(cmd), "exit": None, "ok": False,
-                       "tail": f"{type(e).__name__}: {e}", "seconds": 0}
-            t.verify.append(rec)
-            log.info("[%s/%s] 外部复核 `%s` → exit=%s", getattr(self, "_rid", "-"), t.id,
-                     rec["cmd"], rec["exit"])
+            rec = await self.supervisor.run(cmd, cwd=wd, timeout=timeout, merge_stderr=True,
+                                            env=self._verify_env(), label=f"verify:{t.id}")
+            text = rec.out.decode("utf-8", "replace") if rec.out else rec.err_text()
+            ran, failed = self._parse_test_counts(text)
+            entry = {"cmd": " ".join(cmd), "exit": rec.exit, "ok": bool(rec.ok),
+                     "seconds": rec.seconds, "tests_run": ran, "tests_failed": failed,
+                     "timed_out": rec.timed_out, "tree_reaped": rec.tree_reaped,
+                     "tail": text[-1200:]}
+            if rec.timed_out:
+                entry["ok"] = False
+                entry["tail"] = f"超时 {timeout}s（进程树已回收: {rec.tree_reaped}）"
+            t.verify.append(entry)
+            log.info("[%s/%s] 外部复核 `%s` → exit=%s tests=%s failed=%s",
+                     getattr(self, "_rid", "-"), t.id, entry["cmd"], entry["exit"], ran, failed)
 
     async def _run_task(self, t: TeamTask, run: TeamRun, feedback: str = "") -> None:
         # 依赖必须"等"而不是"跳过"：并行派发时前置往往还在跑（实测 t2 被直接跳过）
@@ -730,18 +800,26 @@ class TeamRunner:
                 dep = run.tasks.get(d)
             if dep is not None and dep.status != "done":
                 t.status = "skipped"
+                t.last_error = f"前置 {d} 未成功（{dep.status}）"
                 log.info("[%s/%s] 前置 %s 未成功（%s），跳过", run.id, t.id, d, dep.status)
                 return
         prompt = t.prompt
         if feedback:
-            prompt += f"\n\n## 审计打回意见（必须逐条处理）\n{feedback}"
+            # 打回意见可能引用了私有产出：同样按消费者信任域过滤（P0-01）
+            prompt += ("\n\n## 审计打回意见（必须逐条处理）\n"
+                       + self.policy.filter_text(feedback, "internal", t.harness,
+                                                 "审计打回意见", derived=True))
         async with self.sem:
             t.status = "running"
             log.info("[%s/%s] ▶ %s (%s)", run.id, t.id, t.harness, t.role)
+            if t.result:                        # 重做：上一轮花费不能因为覆盖而消失（P2-02）
+                t.cost_history.append(t.result.cost)
             t.result = await self.o._run_one(Task(prompt=prompt, harness=t.harness, purpose="team_work"))
             t.status = "done" if t.result.ok else "failed"
+            t.last_error = t.result.error
         # 需要自验证的任务：由流水线亲自跑测试，把退出码作为审计证据
         if t.status == "done" and (t.needs_exec or t.can_exec):
+            run.state = STATE_VERIFYING
             await self._verify(t)
 
     def _missing_acceptance(self, run: TeamRun, data: dict) -> list:
@@ -758,10 +836,36 @@ class TeamRunner:
                 missing.append(a)
         return missing
 
+    def _deterministic_gate(self, run: TeamRun) -> list:
+        """系统自己掌握的事实：必要测试失败 / 需要实证却没有证据（P1-04）。
+
+        这些结论不来自模型，因此**AI 审计员给出 pass 也不能覆盖**。返回阻断原因列表；
+        非空时代码把 verdict 强制改成 reject，并把对应验收项补记为 fail。
+        """
+        problems = []
+        needs_exec_any = acceptance_needs_exec(run.acceptance)
+        for t in run.tasks.values():
+            if t.status != "done":
+                continue
+            if t.needs_exec and not t.can_exec:
+                problems.append(f"{t.id} 声明需要执行能力，但执行器 {t.harness} 不能执行命令")
+                continue
+            if t.needs_exec or needs_exec_any:
+                if not t.verify:
+                    problems.append(f"{t.id} 需要实证，但系统没有产生任何测试证据（无测试文件或未触发复核）")
+                else:
+                    bad = [v for v in t.verify if not v.get("ok")]
+                    if bad:
+                        problems.append(
+                            f"{t.id} 外部复核失败：`{bad[0].get('cmd')}` exit={bad[0].get('exit')} "
+                            f"(tests_run={bad[0].get('tests_run')}, failed={bad[0].get('tests_failed')})")
+        return problems
+
     async def _audit(self, run: TeamRun) -> dict:
-        parts = _fmt_parts({k: v for k, v in run.tasks.items()})
+        parts = _fmt_parts(run.tasks, policy=self.policy, consumer=self.auditor)
         q = fill(AUDIT_PROMPT, goal=run.goal, acceptance="\n".join(f"- {a}" for a in run.acceptance),
-                 parts=parts, deliverable=run.deliverable, verify=_fmt_verify(run.tasks))
+                 parts=parts, deliverable=run.deliverable,
+                 verify=_fmt_verify(run.tasks, policy=self.policy, consumer=self.auditor))
         cost, last_err = 0.0, None
         # 审计自身失败（执行失败 / 输出不可解析）不等于任务不合格：
         # 先重试一次审计；仍不行就记 blocker 并如实交付，不拿 worker 顶罪
@@ -802,6 +906,25 @@ class TeamRunner:
                     {"severity": "major", "problem": f"审计漏检 {len(missing)} 条验收项",
                      "fix": "审计需逐条覆盖 acceptance，每条给出证据"})
                 log.warning("[%s] 审计漏检 %d 条验收项，系统补记 fail", run.id, len(missing))
+            # 确定性闸门（P1-04）：测试失败/无证据时，AI 的 PASS 无效
+            blockers = self._deterministic_gate(run)
+            if blockers:
+                data["verdict"] = "reject"
+                data["deterministic_blockers"] = blockers
+                for b in blockers:
+                    if b not in run.delivery_blockers:
+                        run.delivery_blockers.append(b)
+                data.setdefault("findings", []).append(
+                    {"severity": "blocker",
+                     "problem": "确定性闸门：" + "；".join(blockers),
+                     "fix": "修到测试退出码为 0 且产生复核证据；模型自述不能替代退出码"})
+                for a in run.acceptance:
+                    if any(h in str(a).lower() for h in EXEC_HINTS):
+                        data.setdefault("checklist", []).append(
+                            {"item": str(a), "status": "fail",
+                             "evidence": "必要测试失败或缺少测试证据（系统判定）"})
+                log.warning("[%s] 确定性闸门拒绝通过：%s", run.id, "；".join(blockers))
+            self._rid = run.id
             return data
         return {"verdict": "reject", "harness": self.auditor, "cost": cost,
                 "audit_failed": True, "checklist": [],
@@ -815,13 +938,14 @@ class TeamRunner:
         if not self.commander or not self.auditor:
             raise TeamError("team.commander / team.auditor 未配置")
         t0 = time.time()
-        plan, plan_cost = await self._plan(goal)
+        plan, plan_cost = await self._plan(goal)          # 已过 PlanValidator
         tasks = {}
-        for i, s in enumerate(plan["subtasks"]):
-            tid = str(s.get("id") or f"t{i + 1}")
+        for s in plan["subtasks"]:
+            tid = s["id"]                                  # 已在 validator 里校验/生成
             tasks[tid] = TeamTask(tid, s["role"], str(s["prompt"]),
                                   [str(d) for d in (s.get("deps") or [])],
-                                  needs_exec=bool(s.get("needs_exec")))
+                                  needs_exec=bool(s.get("needs_exec")),
+                                  needs_write=bool(s.get("needs_write")))
         acceptance = [str(a) for a in (plan.get("acceptance") or [])]
         need_exec_any = acceptance_needs_exec(acceptance)
         for t in tasks.values():
@@ -833,98 +957,150 @@ class TeamRunner:
             if text_needs_write(t.prompt, " ".join(acceptance)) and not t.needs_write:
                 t.needs_write = True
                 log.info("[pre/%s] 任务要求落地文件，强制 needs_write=True", t.id)
-        for t in tasks.values():
-            t.harness = self.harness_for(t.role, t.needs_exec, t.needs_write)
-            a = self.o.adapters[t.harness]
-            t.can_exec = self.can_execute(a)
-            t.can_write = self.can_write(a)
-        run = TeamRun(goal=goal, tasks=tasks,
-                      acceptance=acceptance,
+
+        run = TeamRun(goal=goal, tasks=tasks, acceptance=acceptance,
                       deliverable=str(plan.get("deliverable") or ""),
-                      state="running", extra_cost=plan_cost)
+                      state=STATE_RUNNING, extra_cost=plan_cost)
+        if run_id:                      # 与控制台/接口的 id 对齐，保证 plans/<id>.md 可被找到
+            try:
+                run.id = pathsec.validate_id(run_id, field="run_id")
+            except pathsec.PathSecurityError as e:
+                raise TeamError(str(e)) from e
+        # 能力选择（P1-01）：任何一个角色选不出胜任的执行器，都在**启动 Worker 之前**失败
+        try:
+            for t in tasks.values():
+                t.harness = self.harness_for(t.role, t.needs_exec, t.needs_write)
+                t.can_exec = self.caps.can_execute(t.harness)
+                t.can_write = self.caps.can_write(t.harness)
+        except CapabilityError as e:
+            run.state = STATE_FAILED
+            run.delivery_blockers.append(f"{e.code}: {e}")
+            raise
         if on_start:                    # 运行中实时进度：先把对象引用交给调用方，任务状态原地更新
             on_start(run)
-        if run_id:                      # 与控制台/接口的 id 对齐，保证 plans/<id>.md 可被找到
-            run.id = run_id
         run.extra_cost_by = {self.commander: plan_cost} if plan_cost else {}
         log.info("[%s] 指挥官拆成 %d 个子任务，验收项 %d 条", run.id, len(tasks), len(run.acceptance))
         await self._save(run)
 
-        # 第 1 轮执行
-        await asyncio.gather(*(self._run_task(t, run) for t in tasks.values()))
-        await self._save(run)
-
-        # 审计 + 打回
-        round_no = 0
-        while True:
-            run.state = "auditing"
-            run.audit = await self._audit(run)
-            verdict = (run.audit or {}).get("verdict")
-            await self._save(run)
-            log.info("[%s] 审计: %s", run.id, verdict)
-            if verdict == "pass":
-                break
-            if (run.audit or {}).get("audit_failed"):
-                log.warning("[%s] 审计侧故障，不重派 worker，直接带缺陷交付", run.id)
-                break
-            bad = [t for t in tasks.values() if t.status in ("failed", "skipped")]
-            findings = run.audit.get("findings") or []
-            if round_no >= self.max_rework:
-                log.warning("[%s] 已达打回上限 %d，带缺陷交付", run.id, self.max_rework)
-                break
-            if not bad and not findings:
-                break
-            round_no += 1
-            run.state = "rework"
-            feedback = "\n".join(f"- [{f.get('severity')}] {f.get('problem')} → {f.get('fix')}" for f in findings)
-            targets = bad or list(tasks.values())
-            for t in targets:
-                t.rounds += 1
-                t.status = "pending"
-            log.info("[%s] 第 %d 轮打回，重派 %d 个任务", run.id, round_no, len(targets))
-            await self._save(run)
-            await asyncio.gather(*(self._run_task(t, run, feedback) for t in targets))
+        try:
+            # 第 1 轮执行
+            await asyncio.gather(*(self._run_task(t, run) for t in tasks.values()))
+            run.state = STATE_AUDITING if any(t.verify for t in tasks.values()) else STATE_RUNNING
             await self._save(run)
 
-        # 最终交付
-        parts = _fmt_parts({k: v for k, v in run.tasks.items()})
+            # 审计 + 打回
+            round_no = 0
+            while True:
+                run.state = STATE_AUDITING
+                run.audit = await self._audit(run)
+                run.audit_history.append(dict(run.audit or {}))
+                verdict = (run.audit or {}).get("verdict")
+                await self._save(run)
+                log.info("[%s] 审计: %s", run.id, verdict)
+                if verdict == "pass":
+                    break
+                if (run.audit or {}).get("audit_failed"):
+                    log.warning("[%s] 审计侧故障，不重派 worker，直接带缺陷交付", run.id)
+                    break
+                bad = [t for t in tasks.values() if t.status in ("failed", "skipped")]
+                findings = run.audit.get("findings") or []
+                if round_no >= self.max_rework:
+                    log.warning("[%s] 已达打回上限 %d，带缺陷交付", run.id, self.max_rework)
+                    break
+                if not bad and not findings and not run.audit.get("deterministic_blockers"):
+                    break
+                round_no += 1
+                run.state = STATE_REWORK
+                feedback = "\n".join(f"- [{f.get('severity')}] {f.get('problem')} → {f.get('fix')}"
+                                     for f in findings)
+                targets = bad or list(tasks.values())
+                for t in targets:
+                    t.rounds += 1
+                    t.status = "pending"
+                log.info("[%s] 第 %d 轮打回，重派 %d 个任务", run.id, round_no, len(targets))
+                await self._save(run)
+                await asyncio.gather(*(self._run_task(t, run, feedback) for t in targets))
+                await self._save(run)
+        except asyncio.CancelledError:
+            run.state = STATE_CANCELLED
+            run.delivery_blockers.append("运行被取消（用户/服务关闭）；已终止在途任务")
+            try:
+                await self._save(run)
+            finally:
+                raise
+
+        # 最终交付（带缺陷也要交付正文，但不标记为通过验收）
+        parts = _fmt_parts(run.tasks, policy=self.policy, consumer=self.commander)
         audit_txt = json.dumps({k: v for k, v in (run.audit or {}).items() if k != "cost"},
                                ensure_ascii=False, indent=2)
         r = await self._call(self.commander,
                              fill(DELIVER_PROMPT, goal=goal, deliverable=run.deliverable,
                                   parts=parts, audit=audit_txt), "team_deliver")
         run.final = (r.output if r.ok else f"（交付汇总失败: {r.error}）")
+        if not r.ok:
+            run.delivery_blockers.append(f"交付汇总失败：{r.error}")
         run.extra_cost += r.cost
         run.extra_cost_by[self.commander] = round(
             (run.extra_cost_by or {}).get(self.commander, 0.0) + r.cost, 6)
-        run.state = "delivered"
-        self._write_deliverable(run)
+
+        # 三个状态各自落定（P1-05）：执行/质量/产物，任一不满足就不是 delivered
+        verdict = (run.audit or {}).get("verdict")
+        if (run.audit or {}).get("audit_failed"):
+            run.quality_state = QUALITY_NOT_RUN
+        elif verdict == "pass":
+            run.quality_state = QUALITY_PASS
+        else:
+            run.quality_state = QUALITY_REJECT
+        if run.quality_state != QUALITY_PASS:
+            run.delivery_blockers.append(f"质量验收未通过（verdict={verdict or 'none'}）")
+        # 再跑一次确定性闸门：交付前把测试失败/无证据钉死
+        for b in self._deterministic_gate(run):
+            if b not in run.delivery_blockers:
+                run.delivery_blockers.append(b)
+        run.artifact_state = ARTIFACT_OK if self._write_deliverable(run) else ARTIFACT_FAILED
+        run.state = run.delivery_state()
         await self._save(run)
-        log.info("[%s] 交付完成 %.1fs 成本 ¥%.4f", run.id, time.time() - t0, run.total_cost)
+        log.info("[%s] 交付完成 %.1fs 成本 ¥%.4f（状态 %s / 质量 %s / 产物 %s）",
+                 run.id, time.time() - t0, run.total_cost, run.state,
+                 run.quality_state, run.artifact_state)
         return run
 
-    def _write_deliverable(self, run: TeamRun) -> None:
-        """交付物落盘：<deliverables_dir>/<run_id>/ 下放 deliverable.md / report.md / tasks/*.md"""
-        base = self.cfg.get("deliverables_dir") or "deliverables"
-        d = os.path.abspath(os.path.join(base, run.id))
+    def _write_deliverable(self, run: TeamRun) -> bool:
+        """交付物落盘：<deliverables_dir>/<run_id>/ 下放 deliverable.md / report.md / tasks/*.md
+
+        P0-03：run_id 与子任务 id 都来自模型/外部，落盘前必须过严格校验并确认
+        解析后的绝对路径仍在 deliverables 根内（历史实现直接 join，`id="../../x"` 可越界写）。
+        """
+        base = os.path.abspath(os.path.expanduser(str(self.cfg.get("deliverables_dir") or "deliverables")))
         try:
+            run.id = pathsec.validate_id(run.id, field="run_id")
+            d = pathsec.safe_join(base, run.id, field="deliverable dir")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "deliverable.md"), "w", encoding="utf-8") as f:
                 f.write(f"# 交付：{run.goal}\n\n")
-                f.write(f"> run_id `{run.id}` · 状态 {run.state} · "
+                f.write(f"> run_id `{run.id}` · 状态 {run.delivery_state()} · "
+                        f"质量 {run.quality_state} · 产物 {run.artifact_state} · "
                         f"审计 {(run.audit or {}).get('verdict', '-')} · 成本 ¥{run.total_cost:.4f}\n\n")
+                if run.delivery_blockers:
+                    f.write("## ⛔ 未达标项（不计为通过验收）\n")
+                    for b in run.delivery_blockers:
+                        f.write(f"- {b}\n")
+                    f.write("\n")
                 f.write(run.final or "（无交付内容）\n")
             with open(os.path.join(d, "report.md"), "w", encoding="utf-8") as f:
                 f.write(run.to_markdown())
-            tdir = os.path.join(d, "tasks")
+            tdir = pathsec.safe_join(d, "tasks", field="tasks dir")
             os.makedirs(tdir, exist_ok=True)
             for t in run.tasks.values():
+                tid = pathsec.validate_id(t.id, field="子任务 id")
+                target = pathsec.safe_join(tdir, f"{tid}.md", field="子任务交付文件")
                 body = (t.result.output if t.result else "") or (t.result.error if t.result else "")
-                with open(os.path.join(tdir, f"{t.id}.md"), "w", encoding="utf-8") as f:
-                    f.write(f"# {t.id}（{t.role} / {t.harness} / {t.status}）\n\n"
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(f"# {tid}（{t.role} / {t.harness} / {t.status}）\n\n"
                             f"## 任务\n{t.prompt}\n\n## 产出\n{body or '（无）'}\n")
                     for v in t.verify:
-                        f.write(f"\n## 外部复核 `{v.get('cmd')}` → exit={v.get('exit')}\n"
+                        f.write(f"\n## 外部复核 `{v.get('cmd')}` → exit={v.get('exit')}"
+                                f" tests={v.get('tests_run')} failed={v.get('tests_failed')}\n"
                                 f"```\n{v.get('tail', '')[-1500:]}\n```\n")
             run.deliverable_path = d
             keep = int(self.cfg.get("deliverables_keep", 20) or 0)
@@ -956,8 +1132,11 @@ class TeamRunner:
             except Exception:                      # 治理失败绝不能影响交付
                 log.warning("[%s] 归档治理失败（不影响本次交付）", run.id, exc_info=True)
             log.info("[%s] 交付物已落盘 %s", run.id, d)
-        except OSError as e:
+            return True
+        except (OSError, pathsec.PathSecurityError) as e:
             log.warning("[%s] 交付物落盘失败: %s", run.id, e)
+            run.delivery_blockers.append(f"产物持久化失败：{e}")
+            return False
 
     async def _save(self, run: TeamRun):
         await self.o.vault.write(f"plans/{run.id}.md", run.to_markdown())

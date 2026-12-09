@@ -80,6 +80,16 @@ def pass_audit(_n):
                        "findings": []}, ensure_ascii=False)
 
 
+def pass_audit_of(items):
+    """按给定验收项逐条给 pass（用于不让"审计漏检"干扰被测行为）"""
+    def _f(_n):
+        return json.dumps({"verdict": "pass",
+                           "checklist": [{"item": i, "status": "pass", "evidence": "已核对"}
+                                         for i in items],
+                           "findings": []}, ensure_ascii=False)
+    return _f
+
+
 def reject_then_pass(n):
     if n <= 1:
         return json.dumps({"verdict": "reject", "checklist": [
@@ -183,7 +193,7 @@ async def case_verify_gate():
 async def case_cost_split():
     """按执行器拆成本，且各份之和等于 total_cost"""
     plan = {"subtasks": [{"id": "t1", "role": "text", "prompt": "写文案", "deps": []}],
-            "acceptance": ["短"], "deliverable": "文案"}
+            "acceptance": ["少于 60 字"], "deliverable": "文案"}
     orch = FakeOrch(plan, lambda p: "短文案", pass_audit)
     run = await TeamRunner(orch, dict(TEAM, deliverables_keep=0)).run("t", run_id="cost-case")
     by = run.cost_by_harness()
@@ -194,6 +204,21 @@ async def case_cost_split():
     assert abs(sum(by_role.values()) - run.total_cost) < 1e-9, f"岗位成本 {by_role} 之和 != {run.total_cost}"
     assert by_role.get("commander") == round(0.002, 6), by_role
     print(f"✅ 成本按执行器/岗位拆分（{by} · {by_role} 合计 ¥{run.total_cost}）")
+
+
+async def case_cost_rework_history():
+    """P2-02：重做轮次与被覆盖的历史审计成本都必须计入账本（旧实现只算最后一次）"""
+    plan = {"subtasks": [{"id": "t1", "role": "text", "prompt": "写文案", "deps": []}],
+            "acceptance": ["少于 60 字"], "deliverable": "文案"}
+    orch = FakeOrch(plan, lambda p: "长" * 80, reject_then_pass)   # 打回一轮后通过
+    run = await TeamRunner(orch, dict(TEAM, deliverables_keep=0)).run("t", run_id="cost-rework")
+    by = run.cost_by_harness()
+    # 子任务跑了 2 次（首次 + 重做）、审计跑了 2 次：都必须计费，不能因为覆盖结果而丢账
+    assert by.get("work") == round(0.002, 6), f"重做轮次成本丢失：{by}"
+    assert by.get("aud") == round(0.002, 6), f"历史审计成本丢失：{by}"
+    assert len(run.audit_history) == 2, run.audit_history
+    assert abs(sum(by.values()) - run.total_cost) < 1e-9, f"{by} 之和 != {run.total_cost}"
+    print(f"✅ 重做/多轮审计成本不丢（{by} 合计 ¥{run.total_cost}）")
 
 
 async def case_prune():
@@ -333,7 +358,7 @@ async def case_cross_machine_rebind():
     """换一台机器：配置里写的执行器不存在时，按能力自动换人（而不是直接崩）"""
     plan = {"subtasks": [{"id": "t1", "role": "office", "prompt": "写文件", "deps": []}],
             "acceptance": ["产出文件"], "deliverable": "d"}
-    orch = FakeOrch(plan, lambda p: "ok", pass_audit)
+    orch = FakeOrch(plan, lambda p: "ok", pass_audit_of(["产出文件"]))
     runner = TeamRunner(orch, dict(TEAM, workers={"office": ["ghost_harness"]}))
     assert runner.rebound.get("office"), f"应记录替代: {runner.rebound}"
     got = runner.workers["office"]
@@ -470,7 +495,7 @@ async def case_team_persistence():
 
     api2 = ConsoleAPI(orch, cfg=cfg)      # 模拟重启：全新实例，只有磁盘
     v = api2.get_team("persist-case")
-    assert v["state"] in ("delivered", "failed"), v
+    assert v["state"] in ("delivered", "review_required", "failed"), v
     assert v.get("acceptance"), v
     assert v.get("tasks"), v
     print("✅ 团队记录持久化（重启后仍可查详情）")
@@ -481,15 +506,17 @@ async def main():
                "delivered", "pass", 0, 1)
     await case("打回一轮后通过", plan_one(), lambda p: "长" * 80, reject_then_pass,
                "delivered", "pass", 1, 2)
-    await case("始终不合格→带缺陷交付", plan_one(), lambda p: "长" * 80, always_reject,
-               "delivered", "reject", 1, 2)
+    await case("始终不合格→带缺陷交付（review_required，不算通过验收）",
+               plan_one(), lambda p: "长" * 80, always_reject,
+               "review_required", "reject", 1, 2)
     await case("审计无法解析→按 blocker，重试审计但不连坐 worker", plan_one(), lambda p: "短文案", garbage_audit,
-               "delivered", "reject", 0, 2)
+               "review_required", "reject", 0, 2)
     await case_routing("只写不跑 → 用快的执行器", False, "fast")
     await case_routing("要跑测试自验证 → 自动跳过不能执行的执行器", True, "slow")
     await case_write_routing()
     await case_verify_gate()
     await case_cost_split()
+    await case_cost_rework_history()
     await case_prune()
     await case_archive_governance()
     await case_archive_loadable()

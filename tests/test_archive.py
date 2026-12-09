@@ -110,13 +110,13 @@ def case_pack_and_query():
     api = ConsoleAPI(SimpleNamespace(), cfg=cfg)
     got = api.get_team("old-1")
     assert got["goal"] == "目标 old-1" and got["state"] == "delivered", got
-    try:
-        api.get_team_deliverable("old-1")
-        raise AssertionError("目录已被压缩，交付物接口应报 404 并提示 restore")
-    except APIError as e:
-        assert e.status == 404, e.status
-        assert f"archivectl.py --restore old-1" in e.msg, e.msg
-    print("✅ 压缩后控制台仍能查到记录；交付物接口给出 restore 提示")
+    # P2-06 契约变更：压缩后的交付物不再报 404（"读不到"与"从未产出"无法区分），
+    # 改为 200 + 结构化 archive 状态 + restore 提示。断言比旧版更严（必须给出 state/rel/hint）。
+    dl = api.get_team_deliverable("old-1")
+    assert dl["state"] == "packed", dl
+    assert dl["archive"]["rel"].endswith("old-1.tar.gz"), dl
+    assert f"archivectl.py --restore old-1" in dl["hint"], dl
+    print("✅ 压缩后控制台仍能查到记录；交付物接口返回 packed 状态 + restore 提示（不再 404）")
 
     r = archive.restore(cfg, "old-1")
     assert r["ok"], r
@@ -222,7 +222,7 @@ def case_evict_requires_identical_blob():
 
 
 def case_partial_cleanup():
-    """残留目录：包与账本已完整，重跑只清残留，绝不重打包覆盖完整包（L1 必改项 1）"""
+    """残留目录：包与账本完整、残留内容全部在包里 → 只清残留，不重打包（P0-04 正向用例）"""
     tmp = tempfile.mkdtemp(prefix="arch_partial_")
     root = make_runs(tmp, [("old-1", 45)], pad=20000)
     cfg = {"deliverables_dir": tmp, "archive": {"max_mb": 60, "compress_after_days": 30}}
@@ -230,9 +230,14 @@ def case_partial_cleanup():
     pack = os.path.join(root, "2026", "old-1.tar.gz")
     sha0 = archive._sha256(pack)
     d = os.path.join(root, "2026", "old-1")
-    os.makedirs(d)
-    with open(os.path.join(d, "leftover.md"), "w", encoding="utf-8") as f:
-        f.write("残留")
+    # 用包里的真实成员重建一份残留目录（内容与包逐字节一致 = 删掉不丢数据）
+    with tarfile.open(pack, "r:gz") as tf:
+        member = next(m for m in tf.getmembers() if m.isfile())
+        data = tf.extractfile(member).read()
+    rel = member.name.split("/", 1)[1]
+    os.makedirs(os.path.dirname(os.path.join(d, rel)) or d, exist_ok=True)
+    with open(os.path.join(d, rel), "wb") as f:
+        f.write(data)
     _utime(d, time.time() - 45 * DAY)
 
     res = archive.govern(cfg, apply=True)
@@ -241,7 +246,66 @@ def case_partial_cleanup():
     assert not os.path.isdir(d), "残留目录应被清掉"
     assert archive._sha256(pack) == sha0, "完整包不该被残缺目录重打包覆盖"
     shutil.rmtree(tmp, ignore_errors=True)
-    print("✅ 残留目录：只清理不重打包，完整包的 sha256 不变")
+    print("✅ 残留目录（内容全在包内）：只清理不重打包，完整包的 sha256 不变")
+
+
+def case_cleanup_blocks_foreign_data():
+    """残留目录含包外新文件/被改内容 → 拒绝删除并转人工（P0-04 核心：不允许丢数据）"""
+    tmp = tempfile.mkdtemp(prefix="arch_foreign_")
+    root = make_runs(tmp, [("old-1", 45)], pad=20000)
+    cfg = {"deliverables_dir": tmp, "archive": {"max_mb": 60, "compress_after_days": 30}}
+    archive.govern(cfg, apply=True)
+    pack = os.path.join(root, "2026", "old-1.tar.gz")
+    sha0 = archive._sha256(pack)
+    d = os.path.join(root, "2026", "old-1")
+    os.makedirs(d)
+    with open(os.path.join(d, "leftover.md"), "w", encoding="utf-8") as f:
+        f.write("打包之后才写入的内容——包里没有，删了就真丢了")
+    _utime(d, time.time() - 45 * DAY)
+
+    res = archive.govern(cfg, apply=True)
+    acts = [a for a in res["actions"] if a["run_id"] == "old-1"]
+    assert acts and acts[0]["action"] == "cleanup-blocked", res["actions"]
+    assert "包外内容" in acts[0]["reason"], acts
+    assert os.path.isfile(os.path.join(d, "leftover.md")), "包外数据必须原样保留"
+    assert archive._sha256(pack) == sha0, "包不该被动过"
+    man = archive.load_manifest(root)
+    assert man["old-1"].get("cleanup_blocked", {}).get("reason"), "异常必须记进账本"
+    with open(os.path.join(root, archive.GOVLOG), encoding="utf-8") as f:
+        assert "CLEANUP-BLOCKED" in f.read(), "异常必须留痕"
+    assert any("未清理" in w for w in res["warnings"]), res["warnings"]
+
+    # 人工处理后再跑一次：内容仍是包外的 → 继续拒绝（幂等，不会"第二次就删"）
+    res2 = archive.govern(cfg, apply=True)
+    acts2 = [a for a in res2["actions"] if a["run_id"] == "old-1"]
+    assert acts2 and acts2[0]["action"] == "cleanup-blocked", res2["actions"]
+    assert os.path.isfile(os.path.join(d, "leftover.md"))
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("✅ 残留目录含包外数据：拒绝删除、原样保留、账本+日志留痕、重复治理不偷偷删除")
+
+
+def case_cleanup_blocks_corrupt_pack():
+    """包被截断/替换（sha256 与账本不一致）→ 不删残留目录（那是唯一完好的副本来源）"""
+    tmp = tempfile.mkdtemp(prefix="arch_corrupt_")
+    root = make_runs(tmp, [("old-1", 45)], pad=20000)
+    cfg = {"deliverables_dir": tmp, "archive": {"max_mb": 60, "compress_after_days": 30}}
+    archive.govern(cfg, apply=True)
+    pack = os.path.join(root, "2026", "old-1.tar.gz")
+    d = os.path.join(root, "2026", "old-1")
+    os.makedirs(d)
+    with open(os.path.join(d, "deliverable.md"), "w", encoding="utf-8") as f:
+        f.write("残留副本")
+    _utime(d, time.time() - 45 * DAY)
+    with open(pack, "ab") as f:                    # 包被追加垃圾 → sha256 不再匹配账本
+        f.write(b"tampered")
+
+    res = archive.govern(cfg, apply=True)
+    acts = [a for a in res["actions"] if a["run_id"] == "old-1"]
+    assert acts and acts[0]["action"] == "cleanup-blocked", res["actions"]
+    assert "sha256" in acts[0]["reason"], acts
+    assert os.path.isdir(d), "损坏包不得触发原目录删除"
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("✅ 损坏包（sha256 与账本不一致）：不触发残留目录删除")
 
 
 def case_restore_rejects_members():
@@ -303,11 +367,10 @@ def case_load_order_and_state():
     archive.govern(cfg2, apply=True)
     api2 = ConsoleAPI(SimpleNamespace(), cfg=cfg2)
     assert api2.get_team("old-task")["archive_state"] == "evicted", api2.get_team("old-task")
-    try:
-        api2.get_team_deliverable("old-task")
-        raise AssertionError("应 404")
-    except APIError as e:
-        assert "淘汰" in e.msg, e.msg
+    # P2-06 契约变更：淘汰后不再 404，改为 200 + state=evicted + 恢复指引
+    dl = api2.get_team_deliverable("old-task")
+    assert dl["state"] == "evicted", dl
+    assert "淘汰" in dl["hint"], dl
     shutil.rmtree(tmp, ignore_errors=True)
     print("✅ 查询：按 created 排序、目录优先于旁挂、淘汰状态可见且接口说明清楚")
 
@@ -384,6 +447,8 @@ def main():
     case_evict_requires_commit()
     case_evict_requires_identical_blob()
     case_partial_cleanup()
+    case_cleanup_blocks_foreign_data()
+    case_cleanup_blocks_corrupt_pack()
     case_restore_rejects_members()
     case_load_order_and_state()
     case_verify_and_corrupt()

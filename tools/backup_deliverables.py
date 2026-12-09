@@ -13,9 +13,18 @@
         —— 治理可能先淘汰（删）含密钥的包，工作区看不见它，但提交仍会把内容推上去（2026-12-08 L1 指出）
   2. 体积上限：仓库总量超 max_mb（默认 100MB）
 
-顺序：先扫治理输入 → 治理归档区 → 复扫 → 体积判定 → commit → push。
+顺序：先扫治理输入 → 治理归档区 → 复扫 → 体积判定 → commit → **推送前再扫一次待推送提交** → push。
 读不开的归档包按「命中」处理（fail-closed）：无法确认清白就不推。
-退出码：0 成功/无变化；2 被安全闸门拦下；1 其它失败
+
+同步状态与工作区状态**分开判断**（P1-06）：commit 成功、push 失败时工作区是干净的，
+旧实现会打印"无变化"并 return 0，于是那次提交永远不会被推送出去。现在只要
+`origin/<branch>..HEAD` 还有提交就继续尝试推送（并对这些提交重新做密钥扫描）。
+
+互斥（P2-05）：控制台的自动备份与 `--check` 之外的所有入口共用
+`<deliverables>/.backup.lock` 上的操作系统文件锁；拿不到锁说明另一个进程正在备份，
+本次直接返回 3（不是失败：调用方可以稍后重试），不会两边同时 commit/push 把仓库搞乱。
+
+退出码：0 成功/无变化；1 其它失败；2 被安全闸门拦下；3 另一个备份正在进行
 """
 import argparse
 import io
@@ -29,6 +38,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.orchestrator import load_config          # noqa: E402
+
+LOCKNAME = ".backup.lock"
 
 SECRET_PATTERNS = [
     ("openai/deepseek key", re.compile(r"\bsk-[A-Za-z0-9]{16,}")),
@@ -181,14 +192,34 @@ def govern_archive(cfg) -> dict:
     return govern(cfg, apply=True)
 
 
+IGNORES = ["*.tmp", "*.log", "__pycache__/", ".DS_Store", LOCKNAME, ".govern.lock"]
+
+
+def _ensure_ignore(base: Path) -> None:
+    """锁文件不能进版本库：否则每次备份都会多一个变更，也会把"运行时状态"当交付物推上去。"""
+    p = base / ".gitignore"
+    try:
+        existing = p.read_text(encoding="utf-8") if p.exists() else ""
+    except OSError:
+        existing = ""
+    have = {line.strip() for line in existing.splitlines()}
+    missing = [x for x in IGNORES if x not in have]
+    if not missing and existing:
+        return
+    text = existing + ("" if existing.endswith("\n") or not existing else "\n")
+    text += "\n".join(missing) + "\n"
+    try:
+        p.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def ensure_repo(base: Path, remote: str, branch: str) -> None:
     if not (base / ".git").is_dir():
         base.mkdir(parents=True, exist_ok=True)
         sh(["git", "init", "-q", "-b", branch], base)
         print(f"已初始化仓库 {base}")
-    ignore = base / ".gitignore"
-    if not ignore.exists():
-        ignore.write_text("*.tmp\n*.log\n__pycache__/\n.DS_Store\n", encoding="utf-8")
+    _ensure_ignore(base)
     remotes = sh(["git", "remote"], base, check=False).stdout.split()
     if "origin" not in remotes:
         sh(["git", "remote", "add", "origin", remote], base)
@@ -200,6 +231,73 @@ def ensure_repo(base: Path, remote: str, branch: str) -> None:
 def _gate(cfg, base: Path, branch: str) -> list:
     """两道扫描合并去重：工作区（含包内）+ 待推送提交。"""
     return _dedupe(scan_secrets(base) + scan_pending_push(base, branch))
+
+
+class BackupLock:
+    """备份互斥：OS 持有的排他锁，进程被杀由内核释放（不靠"锁文件多老"猜陈锁）。"""
+
+    def __init__(self, base: Path):
+        self.path = os.path.join(str(base), LOCKNAME)
+        self.fh = None
+
+    def acquire(self) -> None:
+        self.fh = open(self.path, "a+b", buffering=0)
+        try:
+            self.fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fh.close()
+            self.fh = None
+            raise RuntimeError("另一个备份正在进行（持锁中）")
+        try:
+            self.fh.seek(0)
+            self.fh.write(str(os.getpid()).encode()[:16])
+            self.fh.truncate()
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if self.fh is None:
+            return
+        try:
+            self.fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            self.fh.close()
+        except OSError:
+            pass
+        self.fh = None
+
+
+def _unpushed_count(base: Path, branch: str) -> int:
+    """本地分支相对 origin/<branch> 还有多少提交没推上去。
+
+    无法判断时**当作有待推送**（≥1）：宁可多试一次 push（幂等），也不要漏掉。
+    """
+    try:
+        has_remote = subprocess.run(
+            ["git", "-C", str(base), "rev-parse", "--verify", "--quiet", f"origin/{branch}"],
+            capture_output=True).returncode == 0
+        args = (["git", "-C", str(base), "rev-list", "--count", f"origin/{branch}..HEAD"]
+                if has_remote else ["git", "-C", str(base), "rev-list", "--count", "HEAD"])
+        p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            return 1
+        return int((p.stdout or "0").strip() or 0)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 1
 
 
 def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
@@ -221,6 +319,20 @@ def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
         print("deliverables 还不是 git 仓库（用 --init 初始化），跳过")
         return 0
 
+    lock = BackupLock(base)
+    try:
+        lock.acquire()
+    except (RuntimeError, OSError) as e:
+        print(f"⏭ 跳过本次备份：{e}（稍后重试即可，不会丢本次变更）")
+        return 3
+    try:
+        return _backup_locked(cfg, base, remote, branch, max_mb, dry_run, no_push)
+    finally:
+        lock.release()
+
+
+def _backup_locked(cfg, base: Path, remote: str, branch: str, max_mb: float,
+                   dry_run: bool, no_push: bool) -> int:
     # ① 先扫「治理输入」：治理会压缩/删除文件，先看清它将要处理的内容
     hits = _gate(cfg, base, branch)
     if hits:
@@ -253,25 +365,47 @@ def backup(cfg, dry_run=False, no_push=False, init=False) -> int:
         print("   归档治理已尽力（压缩/淘汰按 team.archive）；仍超限请调高 max_mb 或继续压缩")
         return 2
 
+    _ensure_ignore(base)                     # 锁文件永远不进版本库（必须在 add 之前写）
     sh(["git", "add", "-A"], base)
     status = sh(["git", "status", "--porcelain"], base).stdout.strip()
-    if not status:
-        print(f"无变化（{size:.2f}MB），跳过")
+    committed = False
+    if status:
+        n = len(status.splitlines())
+        msg = f"backup: {n} 个文件变更 @ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        print(f"待提交 {n} 个文件（{size:.2f}MB）")
+        if not dry_run:
+            sh(["git"] + git_ident() + ["commit", "-q", "-m", msg], base)
+            committed = True
+            print("已提交:", msg)
+    else:
+        print(f"工作区无变化（{size:.2f}MB）")
+
+    # ④ 同步状态独立判断（P1-06）：工作区干净 ≠ 已经推送
+    unpushed = _unpushed_count(base, branch)
+    if not committed and unpushed <= 0:
+        print("无变化且无未推送提交，跳过")
         return 0
-    n = len(status.splitlines())
-    msg = f"backup: {n} 个文件变更 @ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-    print(f"待提交 {n} 个文件（{size:.2f}MB）")
+    if not committed and unpushed > 0:
+        print(f"⚠ 工作区无变化，但有 {unpushed} 个未推送提交 → 继续完成同步")
+
     if dry_run:
-        print("（dry-run，不提交）")
+        print("（dry-run，不提交/不推送）")
         return 0
-    sh(["git"] + git_ident() + ["commit", "-q", "-m", msg], base)
-    print("已提交:", msg)
     if no_push:
         print("（--no-push，跳过推送）")
         return 0
+
+    # ⑤ 推送前对**最终待推送提交**再扫一次（提交内容可能与治理前不同）
+    hits = scan_pending_push(base, branch)
+    if hits:
+        print("⛔ 待推送提交的密钥扫描命中，拒绝推送：")
+        for f, label in hits[:10]:
+            print(f"   {f}  ← 疑似 {label}")
+        return 2
     p = sh(["git", "push", "-q", "-u", "origin", branch], base, check=False)
     if p.returncode != 0:
         print("推送失败:", (p.stderr or p.stdout).strip()[:300])
+        print("   （提交已保留在本地，下次运行会自动重试推送）")
         return 1
     print("已推送 →", remote)
     return 0

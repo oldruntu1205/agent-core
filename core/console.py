@@ -195,7 +195,9 @@ class ConsoleAPI:
                 subs.append({"id": s.id, "prompt": _clip(s.prompt, 300), "harness": s.harness,
                              "deps": s.deps, "status": s.status, "output": _clip(r.output, 1500) if r else "",
                              "error": r.error if r and r.error else None})
-            if p.final:
+            # P2-01：单子任务时 plan.final **就是** subs[0].result 同一个对象，
+            # 旧实现再 += final.cost 等于把唯一一次调用计费两次。按对象身份去重。
+            if p.final and not any(p.final is s.result for s in p.subtasks.values()):
                 cost += p.final.cost
         f = p.final if p else None
         return {"id": e["id"], "goal": _clip(e["goal"], 300), "state": e["state"], "created": e["created"],
@@ -203,6 +205,7 @@ class ConsoleAPI:
                 "cost": round(cost, 4)}
 
     def list_plans(self, limit: int = 30) -> list[dict]:
+        self._trim_memory()
         es = sorted(self.plans.values(), key=lambda e: e["created"], reverse=True)
         return [self._plan_view(e) for e in es[:max(1, min(int(limit), 100))]]
 
@@ -272,7 +275,8 @@ class ConsoleAPI:
             run = await runner.run(e["goal"], run_id=e["id"], on_start=_attach)
             e["run"], e["state"] = run, run.state
             self._persist_team(e)          # 落盘，重启后可查
-            self.schedule_backup()         # 异步备份到私有仓库
+            self._trim_memory()            # P2-07：收敛历史记录（保护在跑/未落盘的）
+            self.schedule_backup()         # 异步备份到私有仓库（繁忙时排队，不丢请求）
         except Exception as ex:
             log.exception(f"[team {e['id']}] 失败")
             e["state"], e["error"] = "failed", f"{type(ex).__name__}: {ex}"
@@ -289,9 +293,17 @@ class ConsoleAPI:
             return v
         a = run.audit or {}
         audit = {"verdict": a.get("verdict"), "harness": a.get("harness"),
-                 "checklist": a.get("checklist") or [], "findings": a.get("findings") or []}
+                 "checklist": a.get("checklist") or [], "findings": a.get("findings") or [],
+                 "deterministic_blockers": a.get("deterministic_blockers") or [],
+                 "audit_failed": bool(a.get("audit_failed")),
+                 "rounds": len(run.audit_history or [])}
+        # P1-05：执行状态 / 质量验收 / 产物持久化 三个独立状态都暴露给调用方
         v.update({"cost": run.total_cost, "deliverable": run.deliverable,
                   "deliverable_path": run.deliverable_path,
+                  "quality_state": run.quality_state,
+                  "artifact_state": run.artifact_state,
+                  "delivery_state": run.delivery_state(),
+                  "delivery_blockers": list(run.delivery_blockers or []),
                   "cost_by_harness": run.cost_by_harness(),
                   "cost_by_role": run.cost_by_role(),
                   "acceptance": run.acceptance, "audit": audit,
@@ -299,7 +311,10 @@ class ConsoleAPI:
                              "rounds": t.rounds, "needs_exec": t.needs_exec, "can_exec": t.can_exec,
                              "needs_write": t.needs_write, "can_write": t.can_write,
                              "verify": [{"cmd": v.get("cmd"), "exit": v.get("exit"),
-                                         "ok": v.get("ok")} for v in (t.verify or [])],
+                                         "ok": v.get("ok"), "tests_run": v.get("tests_run"),
+                                         "tests_failed": v.get("tests_failed"),
+                                         "tree_reaped": v.get("tree_reaped")}
+                                        for v in (t.verify or [])],
                              "prompt": _clip(t.prompt, 160)} for t in run.tasks.values()]})
         v["final"] = _clip(run.final, 8000) if full else _clip(run.final, 300)
         if full:
@@ -308,8 +323,51 @@ class ConsoleAPI:
         return v
 
     def list_teams(self, limit: int = 30) -> list[dict]:
+        self._trim_memory()
         es = sorted(self.teams.values(), key=lambda x: x["created"], reverse=True)
         return [self._team_view(e) for e in es[:max(1, min(int(limit), 100))]]
+
+    # ---------------- 内存生命周期（P2-07） ----------------
+    LIVE_STATES = ("planning", "running", "verifying", "auditing", "rework")
+
+    def _trim_memory(self) -> dict:
+        """把 plans/teams 的内存记录收敛到上限内。
+
+        保护两类记录：**正在执行的**（state 属于 LIVE_STATES）与**尚未完成持久化的**
+        （跑完但 team.json 还没落盘）。丢弃的都能从 deliverables/ 与 plans 报告重建。
+        """
+        c = self.cfg.get("console") or {}
+        max_plans = int(c.get("max_plans", 200) or 200)
+        max_teams = int(c.get("max_teams", 200) or 200)
+        n1 = self._trim(self.plans, max_plans)
+        n2 = self._trim(self.teams, max_teams, protect_unpersisted=True)
+        if n1 or n2:
+            log.info("内存记录收敛：plans -%d / teams -%d", n1, n2)
+        return {"plans": n1, "teams": n2}
+
+    def _trim(self, store: dict, limit: int, protect_unpersisted: bool = False) -> int:
+        if limit <= 0 or len(store) <= limit:
+            return 0
+        removable = []
+        for key, e in store.items():
+            state = e.get("state")
+            run = e.get("run")
+            if state in self.LIVE_STATES:
+                continue
+            if run is not None and getattr(run, "state", None) in self.LIVE_STATES:
+                continue
+            if e.get("persisted"):
+                removable.append((str(e.get("created") or ""), key))
+                continue
+            if protect_unpersisted and run is not None and not e.get("_persisted"):
+                continue
+            removable.append((str(e.get("created") or ""), key))
+        removable.sort()
+        n = 0
+        for _created, key in removable[:max(0, len(store) - limit)]:
+            store.pop(key, None)
+            n += 1
+        return n
 
     def get_team(self, tid: str) -> dict:
         if tid not in self.teams:
@@ -317,39 +375,84 @@ class ConsoleAPI:
         return self._team_view(self.teams[tid], full=True)
 
     def get_team_deliverable(self, tid: str) -> dict:
-        """读交付物目录：列出文件 + 返回 deliverable.md / report.md 文本（有则给）"""
+        """读交付物目录：列出文件 + 返回 deliverable.md / report.md 文本（有则给）。
+
+        P2-06：交付物可能已经被体积治理压缩（.tar.gz）或淘汰。历史实现在这些情况下
+        一律 404 + 一句提示，前端只能看到"不存在"，与"从未产出"无法区分。
+        现在改为：能读就读（200 live）；读不到但**状态已知**就 200 + 结构化 archive 信息；
+        只有确实没有任何记录时才 404。
+        """
         e = self.teams.get(tid)
         if not e:
             raise APIError(404, "团队任务不存在")
         run = e.get("run")
-        path = (getattr(run, "deliverable_path", "") if run
-                else (e.get("persisted") or {}).get("deliverable_path") or "")
-        if not path or not os.path.isdir(path):
-            hint = "该任务还没有交付物目录"
-            try:                                    # 目录可能是被体积治理压缩或淘汰了
-                from core.archive import find_pack, load_manifest
-                pk = find_pack(self.cfg, tid)
-                st = (load_manifest(str(self._team_store_dir() / "archive")).get(tid) or {})
-                if pk:
-                    hint = (f"该交付物已归档压缩为 {pk['rel']}，"
-                            f"运行 python tools/archivectl.py --restore {tid} 解出即可查看")
-                elif st.get("status") == "evicted":
-                    hint = (f"该交付物已在归档治理中淘汰（记录保留），"
-                            f"原始载荷可从 deliverables 的 git 提交 archive/{st.get('tar') or tid} 恢复")
-            except Exception:
-                pass
-            raise APIError(404, hint)
-        files, texts = [], {}
-        for rel in ("deliverable.md", "report.md"):
-            p = os.path.join(path, rel)
-            if os.path.isfile(p):
-                files.append(rel)
-                with open(p, encoding="utf-8") as f:
-                    texts[rel] = f.read()[:20000]
-        tdir = os.path.join(path, "tasks")
-        if os.path.isdir(tdir):
-            files += [f"tasks/{n}" for n in sorted(os.listdir(tdir))]
-        return {"id": tid, "path": path, "files": files, "texts": texts}
+        raw = (getattr(run, "deliverable_path", "") if run
+               else (e.get("persisted") or {}).get("deliverable_path") or "")
+        path = self._resolve_deliverable_path(raw, tid)
+        if path and os.path.isdir(path):
+            files, texts = [], {}
+            for rel in ("deliverable.md", "report.md"):
+                p = os.path.join(path, rel)
+                if os.path.isfile(p):
+                    files.append(rel)
+                    with open(p, encoding="utf-8") as f:
+                        texts[rel] = f.read()[:20000]
+            tdir = os.path.join(path, "tasks")
+            if os.path.isdir(tdir):
+                files += [f"tasks/{n}" for n in sorted(os.listdir(tdir))]
+            return {"id": tid, "state": "live", "path": path, "files": files, "texts": texts}
+
+        info = self._archive_info(tid)
+        if info:
+            return {"id": tid, "state": info["state"], "path": None, "files": [], "texts": {},
+                    "archive": info, "hint": info["hint"]}
+        raise APIError(404, "该任务还没有交付物目录")
+
+    def _resolve_deliverable_path(self, raw: str, tid: str) -> str:
+        """把记录里的路径解析成**当前**可用的目录；任何越出 deliverables 根的路径都忽略。"""
+        from core import paths as pathsec
+        base = str(self._team_store_dir().resolve())
+        candidates = [raw] if raw else []
+        candidates += [os.path.join(base, tid), os.path.join(base, "archive", "*", tid)]
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                if "*" in cand:
+                    import glob
+                    hits = sorted(glob.glob(cand))
+                    if not hits:
+                        continue
+                    cand = hits[-1]
+                safe = pathsec.assert_inside(base, cand, field="deliverable path")
+            except pathsec.PathSecurityError:
+                log.warning("交付物路径越出 deliverables 根，已忽略: %r", cand)
+                continue
+            if os.path.isdir(safe):
+                return safe
+        return ""
+
+    def _archive_info(self, tid: str) -> dict | None:
+        """压缩/淘汰状态：给前端一个可解释的结果，而不是裸 404。"""
+        try:
+            from core.archive import find_pack, load_manifest, archive_root
+            pk = find_pack(self.cfg, tid)
+            ent = (load_manifest(archive_root(self.cfg)).get(tid) or {})
+        except Exception:
+            return None
+        if pk:
+            return {"state": "packed", "rel": pk["rel"], "bytes": pk.get("bytes"),
+                    "hint": (f"该交付物已归档压缩为 {pk['rel']}，"
+                             f"运行 python tools/archivectl.py --restore {tid} 解出即可查看")}
+        if ent.get("status") == "evicted":
+            return {"state": "evicted", "tar": ent.get("tar"),
+                    "hint": (f"该交付物已在归档治理中淘汰（记录保留），原始载荷可从 deliverables 的 "
+                             f"git 提交 archive/{ent.get('tar') or tid} 恢复")}
+        if ent.get("cleanup_blocked"):
+            return {"state": "cleanup_blocked",
+                    "reason": (ent.get("cleanup_blocked") or {}).get("reason"),
+                    "hint": "归档残留清理被系统拦下（包与目录不一致），已转人工核对"}
+        return None
 
     # ---------------- 用量 ----------------
     # ---------- 团队记录持久化 ----------
@@ -370,7 +473,9 @@ class ConsoleAPI:
             data.pop("persisted", None)
             (base / "team.json").write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            e["_persisted"] = True        # 供 _trim_memory 判断"尚未完成持久化"
         except Exception:
+            e["_persisted"] = False
             log.warning("团队记录落盘失败 %s", e.get("id"), exc_info=True)
 
     def load_teams(self, limit: int = 30) -> int:
@@ -447,33 +552,55 @@ class ConsoleAPI:
         return mod
 
     def schedule_backup(self) -> None:
-        """团队跑完后异步备份，不阻塞交付；同一时刻只跑一个"""
+        """团队跑完后异步备份，不阻塞交付。
+
+        P2-04：历史实现在"上一次备份还在跑"时直接 return —— 这次交付产生的变更就被
+        静默丢掉了。现在改为**排队**：置 pending 标记，当前这轮结束后再跑一次（合并多次请求）。
+        """
         bc = (self.cfg.get("team") or {}).get("backup") or {}
         if not bc.get("enabled"):
             return
         if getattr(self, "_backup_running", False):
-            log.info("上一次备份还没结束，跳过本次")
+            self._backup_pending = True
+            log.info("上一次备份还没结束，本次请求已排队（结束后自动补跑一次）")
             return
 
         async def _do():
             self._backup_running = True
+            rounds = 0
             try:
-                mod = self._load_backup_mod()
-                code = await asyncio.to_thread(mod.backup, self.cfg)
-                self._backup_last = {"code": int(code), "at": _now_iso(),
-                                     "ok": int(code) == 0}
-                if int(code) == 2:
-                    log.warning("deliverables 备份被安全闸门拦下（exit=2）："
-                                "密钥命中或体积超限，先跑 python tools/archivectl.py --apply")
-                else:
-                    log.info("deliverables 备份结束（exit=%s）", code)
-            except Exception:
-                self._backup_last = {"code": 1, "at": _now_iso(), "ok": False}
-                log.warning("deliverables 备份失败", exc_info=True)
+                while True:
+                    rounds += 1
+                    self._backup_pending = False
+                    code = await self.run_backup()
+                    if not self._backup_pending or rounds >= 3:
+                        break
             finally:
                 self._backup_running = False
 
         asyncio.create_task(_do())
+
+    async def run_backup(self) -> int:
+        """自动/手动备份的唯一入口：进程内用同一把 asyncio 锁串行，
+        跨进程由 backup_deliverables 的 OS 文件锁保证（P2-05）。"""
+        if getattr(self, "_backup_lock", None) is None:
+            self._backup_lock = asyncio.Lock()
+        async with self._backup_lock:
+            try:
+                mod = self._load_backup_mod()
+                code = await asyncio.to_thread(mod.backup, self.cfg)
+            except Exception:
+                code = 1
+                log.warning("deliverables 备份异常", exc_info=True)
+            self._backup_last = {"code": int(code), "at": _now_iso(), "ok": int(code) == 0}
+            if int(code) == 2:
+                log.warning("deliverables 备份被安全闸门拦下（exit=2）："
+                            "密钥命中或体积超限，先跑 python tools/archivectl.py --apply")
+            elif int(code) == 3:
+                log.info("deliverables 备份跳过：另一个备份进程正持锁")
+            else:
+                log.info("deliverables 备份结束（exit=%s）", code)
+            return int(code)
 
     # ---------- SSE 实时推送 ----------
     def _sse_snapshot(self) -> str:
@@ -635,8 +762,8 @@ def create_app(cfg: dict):
 
     @app.post("/api/backup")
     async def r_backup():
-        mod = api._load_backup_mod()
-        code = await asyncio.to_thread(mod.backup, cfg)
+        # 手动备份与自动备份共用 console.run_backup（同一把锁 + 同一份状态）
+        code = await api.run_backup()
         return {"ok": code == 0, "exit": code}
 
     @app.get("/api/events")

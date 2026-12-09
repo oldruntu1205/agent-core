@@ -44,6 +44,17 @@ vault:
     failure_limit: 3           # 连续失败几次后暂停向量检索
     cooldown: 300              # 暂停多久（秒），期间自动退回关键词
 
+# 数据分级与信任域（P0-01）：谁会拿到"要外发"的内容，以及每一级数据能否跨域。
+# 未声明时按 personal 运行（沿用 vault.inject 的旧判定），升级不改变现有个人环境行为。
+context_policy:
+  mode: personal                 # personal=沿用旧行为；enterprise=收紧（http_openai 默认受限、
+                                 # 要求可识别沙箱参数、审计员必须只读；python -m core.config_guard 自检）
+  harness_trust: {}              # 显式覆盖 {执行器: trusted|restricted}
+  restricted_harnesses: []       # 追加受限执行器（与 vault.inject.restricted_harnesses 取并集）
+  restricted_max: public         # 受限执行器可收到的最高数据级（记忆类：画像/事实/项目笔记/笔记）
+  restricted_derived_max: internal  # 受限执行器可收到的最高数据级（子任务产出/审计材料）
+  enterprise_http_restricted: true  # enterprise 模式下 http_openai 自动视为受限
+  path_levels: {}                # 覆盖默认路径分级，如 {"projects/": internal}
 harnesses:
   codex:
     type: cli
@@ -275,13 +286,16 @@ team:
     # min_pack_kb: 4               # 小于 N KB 的 run 不打包（小文本打包反而更大），默认 4
   max_subtasks: 6
   audit:
-    max_rework: 1            # 打回上限；超限则带缺陷交付并在报告里标注
+    max_rework: 1            # 打回上限；超限则带缺陷交付并在报告里标注（状态 review_required）
     require_evidence: true   # 审计结论必须引产出原文，拿不出证据的验收项算 fail
+    verify_timeout: 180      # 流水线外部复核（unittest/npm test）单次超时；超时即判 fail 并回收进程树
 
 console:
   host: 127.0.0.1              # 只在本机访问；手机访问改成 0.0.0.0（此时必须设置 token）
   port: 8787
   token: ${CONSOLE_TOKEN}      # 生成: python -c "import secrets; print(secrets.token_urlsafe(24))"
+  max_plans: 200               # 内存里保留的计划记录上限（超出按时间淘汰；在跑/未落盘的不淘汰）
+  max_teams: 200               # 同上，团队运行记录
 
 usage:
   ledger: data/usage.jsonl     # 账本，每次调用一行
@@ -292,8 +306,9 @@ usage:
     monthly: 300               # 全局每月上限（元）
     warn_ratio: 0.8            # 用到 80% 告警
     on_exceed: block           # block = 超限拒绝（任务自动回退 default）；warn = 只告警
+    default_reserve: 0.0       # 拿不到单次费用上界时的预占额度（0 = 不预占，软预算）
     per_harness:
-      deepseek: {daily: 10}
+      deepseek: {daily: 10, max_cost_per_call: 0.2}   # 有上界 ⇒ 硬预算（并发不会超支）
       codex: {daily_calls: 60}           # 订阅制按次数限
       codex_acp: {daily_calls: 60}
       workbuddy: {daily_calls: 30}

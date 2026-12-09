@@ -4,8 +4,21 @@
 - 能拿到真实 token 的用真实值（DeepSeek API 返回 usage），拿不到的按字符估算并标记 estimated
 - 价格按 harness 配置：基础价 + 可选高峰倍率（DeepSeek 高峰价 = 2 × 闲时价）
 - 预算：全局 / 单 harness 的日、月费用上限，以及每日调用次数上限
+
+并发预算（P1-02，2026-12 L1 整改）：旧实现是 `check()` → 调用 → `record()`，
+N 个并发调用会全部在记账之前通过 check，于是**必然超支**。现在改为：
+
+    RESERVE（原子预占上界） → EXECUTE → SETTLE（结算实际值） → RELEASE（失败/取消释放）
+
+- 预占额度来自 `budget.per_harness.<h>.max_cost_per_call`（或全局
+  `budget.max_cost_per_call` / `budget.default_reserve`）。
+- **硬预算**：配置了单次费用上界 ⇒ 预占 ≥ 实际，因此不会突破额度，账本标记 `budget_mode: hard`。
+- **软预算**：拿不到可靠上界的执行器（订阅制、按次计费、估算 token）预占 0 或估值，
+  账本标记 `budget_mode: soft`，**不得**对外宣称硬限额。
+- 重启恢复：预占只在进程内；进程重启时在途调用已经终止，重放账本得到的只有**实际花费**，
+  因此不会重复扣费，也不会留下永久占用。`pending()` 可查当前预占，`reconcile()` 对账。
 """
-import asyncio, json, logging, os, re
+import asyncio, json, logging, os, re, uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +65,21 @@ def normalize_usage(u: dict | None) -> dict | None:
     return {"input": miss, "cached": cached, "output": out or 0, "estimated": False}
 
 
+def _accumulate(store, rec: dict) -> None:
+    """把一条账本记录累加进 {("scope","period"): {...}}（load/_index/reconcile 三处共用）。"""
+    for scope in ("*", rec["harness"]):
+        for period in (rec["day"], rec["month"]):
+            t = store[(scope, period)]
+            t["cost"] += rec["cost"]
+            t["calls"] += 1
+            for k in ("input", "cached", "output"):
+                t[k] += rec[k]
+
+
+def _new_store():
+    return defaultdict(lambda: defaultdict(float))
+
+
 class BudgetExceeded(Exception):
     pass
 
@@ -69,6 +97,9 @@ class UsageTracker:
         self.records: list[dict] = []
         # (scope, period) -> {"cost", "calls", "input", "cached", "output"}
         self.totals = defaultdict(lambda: defaultdict(float))
+        # 在途预占（只影响准入判断，不进账本、不进报表）
+        self._reserved = defaultdict(lambda: defaultdict(float))
+        self._reservations: dict[str, dict] = {}
         self._load()
 
     # ---------- 账本 ----------
@@ -83,13 +114,7 @@ class UsageTracker:
 
     def _index(self, rec: dict):
         self.records.append(rec)
-        for scope in ("*", rec["harness"]):
-            for period in (rec["day"], rec["month"]):
-                t = self.totals[(scope, period)]
-                t["cost"] += rec["cost"]
-                t["calls"] += 1
-                for k in ("input", "cached", "output"):
-                    t[k] += rec[k]
+        _accumulate(self.totals, rec)
 
     def now(self) -> datetime:
         return datetime.now(self.tz)
@@ -128,16 +153,41 @@ class UsageTracker:
         yield harness, "monthly", hb.get("monthly"), "cost"
         yield harness, "daily", hb.get("daily_calls"), "calls"
 
-    def check(self, harness: str):
-        """调用前检查；超限时按 on_exceed 处理: block（拒绝）/ warn（只告警）"""
-        now = self.now()
-        day, month = now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")
-        warn_ratio = self.budget.get("warn_ratio", 0.8)
+    def _period_limits(self, harness: str, at: datetime):
+        day, month = at.strftime("%Y-%m-%d"), at.strftime("%Y-%m")
         for scope, period, limit, metric in self._limits(harness):
             if not limit:
                 continue
-            used = self.totals[(scope, day if period == "daily" else month)][metric]
-            label = f"{'全局' if scope == '*' else scope} {'今日' if period == 'daily' else '本月'}" \
+            yield scope, day if period == "daily" else month, float(limit), metric, period
+
+    def _upper_bound(self, harness: str) -> float:
+        """单次调用可靠费用上界（元）；拿不到返回 0.0（= 软预算）。"""
+        hb = (self.budget.get("per_harness") or {}).get(harness) or {}
+        for v in (hb.get("max_cost_per_call"), self.budget.get("max_cost_per_call"),
+                  self.budget.get("default_reserve")):
+            try:
+                f = float(v) if v is not None else 0.0
+            except (TypeError, ValueError):
+                continue
+            if f > 0:
+                return f
+        return 0.0
+
+    def budget_mode(self, harness: str) -> str:
+        """hard = 有单次费用上界，预占可保证不超；soft = 只能事后统计。"""
+        return "hard" if self._upper_bound(harness) > 0 else "soft"
+
+    def _usage_with_reserved(self, scope: str, period: str, metric: str) -> float:
+        return (self.totals[(scope, period)][metric]
+                + self._reserved[(scope, period)][metric])
+
+    def check(self, harness: str):
+        """调用前检查（不预占，兼容旧调用方；并发安全请用 reserve()）。"""
+        now = self.now()
+        warn_ratio = self.budget.get("warn_ratio", 0.8)
+        for scope, period, limit, metric, pname in self._period_limits(harness, now):
+            used = self._usage_with_reserved(scope, period, metric)
+            label = f"{'全局' if scope == '*' else scope} {'今日' if pname == 'daily' else '本月'}" \
                     f"{'费用' if metric == 'cost' else '调用次数'}"
             unit = self.currency if metric == "cost" else "次"
             if used >= limit:
@@ -145,11 +195,109 @@ class UsageTracker:
                 msg = f"{label}已达上限 {shown}/{limit} {unit}"
                 if self.budget.get("on_exceed", "block") == "block":
                     raise BudgetExceeded(msg)
-                self._warn_once(f"x:{scope}:{period}:{metric}:{day}", "⛔ " + msg + "（warn 模式，继续执行）")
+                self._warn_once(f"x:{scope}:{period}:{metric}:{period}",
+                                "⛔ " + msg + "（warn 模式，继续执行）")
             elif used >= limit * warn_ratio:
-                self._warn_once(f"w:{scope}:{period}:{metric}:{day}",
+                self._warn_once(f"w:{scope}:{period}:{metric}:{period}",
                                 f"⚠️ {label}已用 {used / limit:.0%}（{used:.2f}/{limit} {unit}）" if metric == "cost"
                                 else f"⚠️ {label}已用 {int(used)}/{limit} {unit}")
+
+    # ---------- 预占 / 结算（P1-02） ----------
+    async def reserve(self, harness: str, *, est_cost: float | None = None,
+                      purpose: str = "") -> str:
+        """原子预占一次调用的额度，返回 reservation token。
+
+        准入判断在**同一把锁**里完成（读 totals + 在途 reserved），因此并发调用不会
+        全部挤过 check 再一起超支。拿不到上界的执行器预占 0（软预算），只按次数占位。
+        """
+        est = self._upper_bound(harness) if est_cost is None else max(float(est_cost), 0.0)
+        now = self.now()
+        token = uuid.uuid4().hex
+        async with self._lock:
+            if self.budget.get("on_exceed", "block") == "block":
+                for scope, period, limit, metric, pname in self._period_limits(harness, now):
+                    add = est if metric == "cost" else 1.0
+                    used = self._usage_with_reserved(scope, period, metric)
+                    if used + add > limit + 1e-9:
+                        label = f"{'全局' if scope == '*' else harness} {pname} {metric}"
+                        raise BudgetExceeded(
+                            f"{label} 预占后将超上限（已用 {used:.4f} + 预占 {add:.4f} > {limit}）")
+            for scope in ("*", harness):
+                for period in (now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")):
+                    self._reserved[(scope, period)]["cost"] += est
+                    self._reserved[(scope, period)]["calls"] += 1
+            self._reservations[token] = {"harness": harness, "cost": est, "calls": 1,
+                                         "at": now.isoformat(timespec="seconds"),
+                                         "purpose": purpose,
+                                         "mode": self.budget_mode(harness)}
+        return token
+
+    def _drop_reservation(self, token: str) -> dict | None:
+        r = self._reservations.pop(token, None)
+        if not r:
+            return None
+        at = datetime.fromisoformat(r["at"])
+        for scope in ("*", r["harness"]):
+            for period in (at.strftime("%Y-%m-%d"), at.strftime("%Y-%m")):
+                self._reserved[(scope, period)]["cost"] -= r["cost"]
+                self._reserved[(scope, period)]["calls"] -= r["calls"]
+        return r
+
+    async def release(self, token: str | None) -> None:
+        """失败/取消时释放预占（不写账本：没有发生费用）。"""
+        if not token:
+            return
+        async with self._lock:
+            self._drop_reservation(token)
+
+    async def settle(self, token: str | None, *, task, result, started: datetime,
+                     prompt_text: str) -> dict:
+        """结算：释放预占 → 按**实际**用量记账（同一把锁内写盘 + 索引）。"""
+        rec = self._make_record(task, result, started, prompt_text)
+        async with self._lock:
+            if token:
+                self._drop_reservation(token)
+            self._append(rec)
+        return rec
+
+    def pending(self) -> dict:
+        """当前在途预占（供监控/证据用）。"""
+        return {"count": len(self._reservations),
+                "cost": round(sum(r["cost"] for r in self._reservations.values()), 6),
+                "reservations": sorted(self._reservations.values(), key=lambda r: r["at"])}
+
+    # ---------- 对账（P2 补充要求） ----------
+    def reconcile(self) -> dict:
+        """账本文件 vs 内存汇总：重放账本，逐 (scope, period) 比对。
+
+        `ok=False` 表示报表里的数字与账本对不上（并发写坏/手工改过账本/索引漏记），
+        必须在交付前处理，不能把报表当结论。
+        """
+        store = _new_store()
+        rows = 0
+        bad_lines = 0
+        if self.ledger.is_file():
+            for line in self.ledger.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    _accumulate(store, rec)
+                    rows += 1
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    bad_lines += 1
+        diffs = []
+        keys = set(store) | set(self.totals)
+        for key in sorted(keys):
+            want, got = store.get(key, {}), self.totals.get(key, {})
+            for metric in ("cost", "calls", "input", "cached", "output"):
+                a, b = float(want.get(metric, 0)), float(got.get(metric, 0))
+                if abs(a - b) > 1e-6:
+                    diffs.append({"scope": key[0], "period": key[1], "metric": metric,
+                                  "ledger": round(a, 6), "memory": round(b, 6)})
+        return {"ok": not diffs and not bad_lines, "ledger_rows": rows,
+                "bad_lines": bad_lines, "memory_records": len(self.records),
+                "diffs": diffs[:20]}
 
     def _warn_once(self, key: str, msg: str):
         if key not in self._warned:
@@ -157,25 +305,36 @@ class UsageTracker:
             log.warning(msg)
 
     # ---------- 记账 ----------
-    async def record(self, *, task, result, started: datetime, prompt_text: str) -> dict:
+    def _make_record(self, task, result, started: datetime, prompt_text: str) -> dict:
         usage = result.usage
         if not usage:
             usage = {"input": estimate_tokens(prompt_text), "cached": 0,
                      "output": estimate_tokens(result.output or ""), "estimated": True}
         cost, peak = self.price(result.harness, usage, started)
         result.usage, result.cost = usage, cost
-        rec = {"ts": started.isoformat(timespec="seconds"),
-               "day": started.strftime("%Y-%m-%d"), "month": started.strftime("%Y-%m"),
-               "task_id": task.id, "purpose": task.purpose, "project": task.project,
-               "harness": result.harness, "model": self.pricing.get(result.harness, {}).get("model"),
-               "input": usage["input"], "cached": usage["cached"], "output": usage["output"],
-               "estimated": bool(usage.get("estimated")), "cost": cost, "currency": self.currency,
-               "peak": peak, "ok": result.ok, "seconds": round(result.seconds, 1)}
+        return {"ts": started.isoformat(timespec="seconds"),
+                "day": started.strftime("%Y-%m-%d"), "month": started.strftime("%Y-%m"),
+                "task_id": task.id, "purpose": task.purpose, "project": task.project,
+                "harness": result.harness, "model": self.pricing.get(result.harness, {}).get("model"),
+                "input": usage["input"], "cached": usage["cached"], "output": usage["output"],
+                "estimated": bool(usage.get("estimated")), "cost": cost, "currency": self.currency,
+                "peak": peak, "ok": result.ok, "seconds": round(result.seconds, 1),
+                "budget_mode": self.budget_mode(result.harness),
+                "executor": result.harness,
+                "truncated": bool(getattr(result, "truncated", False))}
+
+    def _append(self, rec: dict) -> None:
+        """写盘 + 索引（调用方必须已持 self._lock）。"""
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self._index(rec)
+
+    async def record(self, *, task, result, started: datetime, prompt_text: str) -> dict:
+        """无预占的记账入口（保留给旧调用方；正常路径请走 reserve→settle）。"""
+        rec = self._make_record(task, result, started, prompt_text)
         async with self._lock:
-            self.ledger.parent.mkdir(parents=True, exist_ok=True)
-            with self.ledger.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            self._index(rec)
+            self._append(rec)
         return rec
 
     # ---------- 报表 ----------
@@ -231,10 +390,17 @@ class UsageTracker:
         g_mon = self.totals.get(("*", month), {}).get("cost", 0.0)
         budget_line = (f"今日 {g_day:.2f} / {b.get('daily', '∞')} {cur} · "
                        f"本月 {g_mon:.2f} / {b.get('monthly', '∞')} {cur} · 超限策略: {b.get('on_exceed', 'block')}")
+        pend = self.pending()
+        pending_line = (f"在途预占：{pend['count']} 次 / {pend['cost']:.4f} {cur}"
+                        "（只影响准入判断，未计入花费）" if pend["count"] else "在途预占：0")
+        hard = sorted(n for n in self.pricing if self.budget_mode(n) == "hard")
+        soft = sorted(n for n in self.pricing if self.budget_mode(n) == "soft")
+        mode_line = (f"预算模式：硬约束 {', '.join(hard) or '-'}；"
+                     f"软约束（无单次上界） {', '.join(soft) or '-'}")
         series = "\n".join(f"| {d} | {c:.4f} | {n} |" for d, c, n in self.daily_series())
         purpose = "\n".join(f"| {k} | {v['calls']} | {v['cost']:.4f} |" for k, v in self.by_purpose(month).items())
         return (f"# 💰 用量与成本\n> 更新于 {now.isoformat(timespec='seconds')} · 估算次数 = 拿不到真实 token、按字符估算的调用\n\n"
-                f"**预算**：{budget_line}\n\n## 今日 {day}\n{table(self.summary(day))}\n\n"
+                f"**预算**：{budget_line}\n\n**{pending_line}**\n{mode_line}\n\n## 今日 {day}\n{table(self.summary(day))}\n\n"
                 f"## 本月 {month}\n{table(self.summary(month))}\n\n"
                 f"## 本月按用途\n| 用途 | 调用 | 费用 ({cur}) |\n|---|---|---|\n{purpose}\n\n"
                 f"## 近 14 天\n| 日期 | 费用 ({cur}) | 调用 |\n|---|---|---|\n{series}\n")

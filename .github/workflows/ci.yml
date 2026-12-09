@@ -1,0 +1,56 @@
+# V0.2.1 CI：Windows 优先，同时验证 Linux。
+# 不依赖任何真实 API key / 生产服务：全部用例都是离线的（假 adapter、临时 git 仓库、
+# 临时目录里的归档区）。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gate:
+    name: gate (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: git 身份（备份重试用例需要 commit）
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: 单元/回归门禁（python tests/run_all.py）
+        # run_all 内含：19 组用例 + 归档账本校验 + 备份密钥/体积自检 + 配置基线自检
+        run: python tests/run_all.py
+
+      - name: 归档账本校验（python tools/archivectl.py --verify）
+        run: python tools/archivectl.py --verify
+
+      - name: 备份闸门自检（python tools/backup_deliverables.py --check）
+        run: python tools/backup_deliverables.py --check
+
+      - name: 个人模式配置基线（只告警）
+        run: python -m core.config_guard config.example.yaml --mode personal
+
+      - name: 企业模式配置基线（必须 0 error）
+        # 该示例配置里不出现 danger-full-access、CLI 执行器带沙箱参数、审计员只读、
+        # 第三方 http 执行器标记为受限；任何一条不满足即 exit=1
+        run: python -m core.config_guard config.enterprise.example.yaml --mode enterprise
