@@ -424,8 +424,9 @@ class ConsoleAPI:
         """区分 active / archived（未压缩归档）/ restored（解回后）三种"能读到"的状态。"""
         try:
             from core.archive import archive_root, load_manifest
-            root = os.path.normcase(os.path.abspath(archive_root(self.cfg)))
-            p = os.path.normcase(os.path.abspath(path))
+            # Windows 上 realpath 会做大小写/8.3 短名的规范化；两边都过一遍再比较
+            root = os.path.normcase(os.path.realpath(os.path.abspath(archive_root(self.cfg))))
+            p = os.path.normcase(os.path.realpath(os.path.abspath(path)))
             if p.startswith(root + os.sep) or p == root:
                 ent = (load_manifest(archive_root(self.cfg)).get(tid) or {})
                 return "restored" if ent.get("status") == "restored" else "archived"

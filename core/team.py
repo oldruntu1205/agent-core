@@ -853,10 +853,14 @@ class TeamRunner:
                                             env=self._verify_env(), label=f"verify:{t.id}")
             text = rec.out.decode("utf-8", "replace") if rec.out else rec.err_text()
             ran, failed = self._parse_test_counts(text)
-            # 验证状态（D2）：零测试 ≠ 通过；超时 ≠ 失败之外的普通失败
+            # 验证状态（D2）：零测试 ≠ 通过。
+            # 注意：Python 3.12 的 `unittest discover` 在"没有跑到任何用例"时返回 **exit=5**
+            # （3.10 是 0）——所以必须先按"实测用例数=0"判定，再按退出码判失败。
             if rec.timed_out:
                 state = V_TIMEOUT
-            elif rec.exit != 0:
+            elif ran == 0 and rec.exit in (0, 5):
+                state = V_NO_TESTS
+            elif rec.exit not in (0, None):
                 state = V_FAILED
             elif ran == 0:
                 state = V_NO_TESTS
