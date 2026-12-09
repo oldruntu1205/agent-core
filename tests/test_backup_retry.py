@@ -152,9 +152,60 @@ def case_mutex():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def case_pending_history_added_then_deleted():
+    """P1-06 补充：敏感文件"新增后删除"仍必须拦住（端点 diff 看不到，历史里有）"""
+    tmp = tempfile.mkdtemp(prefix="bk_hist_del_")
+    mod = load_backup_mod()
+    try:
+        base, remote = init_repos(tmp)
+        cfg = cfg_for(base, remote)
+        write(base, "run-x/secret.md", "token 是 sk-" + "B" * 24 + "\n")
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], base)
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add secret"], base)
+        git(["rm", "-q", "run-x/secret.md"], base)
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "remove secret"], base)
+        assert git(["status", "--porcelain"], base).stdout.strip() == ""
+        assert not os.path.exists(os.path.join(base, "run-x", "secret.md"))
+        objs, err = mod._pending_objects(base, "main")
+        assert not err, err
+        assert any(rel.endswith("secret.md") for _sha, rel in objs), \
+            f"待推送对象里应仍能看到被删除的文件: {objs}"
+        code = mod.backup(cfg)
+        assert code == 2, f"历史里含密钥的提交必须拒绝推送，实际 {code}"
+        assert rev_count(remote) == 0, "含密钥的历史被推上去了"
+        print("✅ 历史扫描：敏感文件新增后删除（工作区已无痕迹）→ 仍拒绝推送")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def case_pending_history_committed_then_cleared():
+    """P1-06 补充：敏感内容提交后被改成干净内容 → 历史 blob 仍在，必须拦住"""
+    tmp = tempfile.mkdtemp(prefix="bk_hist_clear_")
+    mod = load_backup_mod()
+    try:
+        base, remote = init_repos(tmp)
+        cfg = cfg_for(base, remote)
+        write(base, "run-y/notes.md", "api_key = sk-" + "C" * 24 + "\n")
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], base)
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add key"], base)
+        write(base, "run-y/notes.md", "api_key = <redacted>\n")
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], base)
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "redact key"], base)
+        # 工作区与 HEAD 都是干净的 → 只有历史对象里还有密钥
+        assert "sk-" not in open(os.path.join(base, "run-y", "notes.md"), encoding="utf-8").read()
+        code = mod.backup(cfg)
+        assert code == 2, f"改写后的历史仍含密钥，必须拒绝推送，实际 {code}"
+        assert rev_count(remote) == 0
+        print("✅ 历史扫描：敏感内容提交后清除（HEAD 已干净）→ 仍拒绝推送")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     case_retry_after_push_failure()
     case_retry_rescans_commits()
+    case_pending_history_added_then_deleted()
+    case_pending_history_committed_then_cleared()
     case_mutex()
     print("\n✅ 备份重试与互试用例全部通过")
 

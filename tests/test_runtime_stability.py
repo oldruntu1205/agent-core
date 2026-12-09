@@ -96,6 +96,14 @@ def case_deliverable_path_resolution():
                               "persisted": {"id": "run-x", "deliverable_path": "/old/machine/run-x"}}
         got = api.get_team_deliverable("run-x")
         assert got["state"] == "live" and "deliverable.md" in got["texts"], got
+        assert "files" in got and "deliverable.md" in got["files"], got
+        # 未知 id 仍必须是 404（新增的 200 元数据响应只针对"已知任务"）
+        try:
+            api.get_team_deliverable("no-such-run")
+        except Exception as e:
+            assert getattr(e, "status", None) == 404, e
+        else:
+            raise AssertionError("未知 id 必须 404")
         # 越出 deliverables 根的路径必须被忽略（不能借持久化字段读任意目录）
         api.teams["run-evil"] = {"id": "run-evil", "goal": "g", "state": "delivered",
                                  "created": "2026-01-01T00:00:00", "run": None,

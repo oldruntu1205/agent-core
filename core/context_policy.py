@@ -29,7 +29,8 @@
       harness_trust: {}               # {harness: trusted|restricted}
       restricted_harnesses: []        # 追加受限执行器（与 vault.inject 取并集）
       restricted_max: public          # 受限执行器可收到的最高数据级（记忆类）
-      restricted_derived_max: internal  # 受限执行器可收到的最高数据级（子任务产出/审计材料）
+      restricted_derived_max: public  # 受限执行器可收到的最高数据级（子任务产出/审计材料）；
+                                      # 抬到 internal 属于**显式授权**，须自行评估泄露面
       enterprise_http_restricted: true  # enterprise 模式下 http_openai 自动视为受限
       path_levels: {}                 # 覆盖默认路径分级，如 {"projects/": internal}
 """
@@ -96,7 +97,7 @@ class ContextPolicy:
         self.restricted |= {str(x).strip().lower()
                             for x in (cfg.get("restricted_harnesses") or [])}
         self.restricted_max = norm_level(cfg.get("restricted_max"), "public")
-        self.restricted_derived_max = norm_level(cfg.get("restricted_derived_max"), "internal")
+        self.restricted_derived_max = norm_level(cfg.get("restricted_derived_max"), "public")
         self.enterprise_http_restricted = bool(cfg.get("enterprise_http_restricted", True))
         self.restricted_tags = {str(t).strip().lower()
                                 for t in (legacy.get("restricted_tags") or ["public"])}

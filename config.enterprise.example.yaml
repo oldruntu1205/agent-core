@@ -19,7 +19,7 @@ context_policy:
   mode: enterprise
   enterprise_http_restricted: true      # http_openai 会把 prompt 发到第三方 → 自动受限
   restricted_max: public               # 跨域只允许 public 数据（画像/事实/项目笔记默认 private）
-  restricted_derived_max: internal     # 子任务产出可跨域，但"派生于私有上下文"的产出不行
+  restricted_derived_max: public       # 默认只让 public 派生内容跨域；抬到 internal = 显式授权
   harness_trust:
     hermes: restricted
 

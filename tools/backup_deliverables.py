@@ -138,40 +138,77 @@ def _git_blob(base: Path, rel: str):
     return p.stdout if p.returncode == 0 else None
 
 
-def scan_pending_push(base: Path, branch: str) -> list:
-    """扫「本次将要推送的新增提交」里的内容。
+def _git_blob_sha(base: Path, sha: str):
+    p = subprocess.run(["git", "-C", str(base), "cat-file", "blob", sha],
+                       capture_output=True, timeout=120)
+    return p.stdout if p.returncode == 0 else None
 
-    为什么必须扫：归档治理可能先把含密钥的包**淘汰（删掉）**，之后工作区就看不见它了，
-    但这条提交仍在 `origin/<branch>..HEAD` 里，push 会把密钥原样带上去。
+
+MAX_PENDING_OBJECTS = 3000
+
+
+def _pending_objects(base: Path, branch: str):
+    """枚举"本次推送会带上去的全部对象"（blob_sha, path）。
+
+    为什么不能用 `diff origin..HEAD`（2026-12-09 L1 第二轮指出）：
+    端点 diff 只看**最终树**的差异。若某次提交先加入一个含密钥的文件、后续提交又把它删掉，
+    最终树里看不到它，但它的 blob 仍在 `origin..HEAD` 这段历史里，push 会原样带上去。
+    `git rev-list --objects origin..HEAD` 给出的正是"可达但远端不可达"的对象集合，
+    包含这种"新增后又删除"的 blob。
+
+    返回 (objects, error)；error 非空表示无法完整枚举 → 调用方 fail-closed。
     """
     try:
         has_remote = subprocess.run(
             ["git", "-C", str(base), "rev-parse", "--verify", "--quiet", f"origin/{branch}"],
             capture_output=True).returncode == 0
-        if has_remote:
-            args = ["git", "-C", str(base), "diff", "--name-only", "--diff-filter=AMR",
-                    f"origin/{branch}..HEAD"]
-        else:
-            args = ["git", "-C", str(base), "ls-tree", "-r", "--name-only", "HEAD"]
-        p = subprocess.run(args, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return [("git", "无法列出待推送文件（无法确认是否含密钥）")]      # fail-closed
+        rev_range = f"origin/{branch}..HEAD" if has_remote else "HEAD"
+        p = subprocess.run(["git", "-C", str(base), "rev-list", "--objects", rev_range],
+                           capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"无法枚举待推送对象（{type(e).__name__}）"
     if p.returncode != 0:
-        return [("git", "无法列出待推送文件（无法确认是否含密钥）")]
+        return None, "无法枚举待推送对象（无法确认是否含密钥）"
+    out, seen = [], set()
+    for line in (p.stdout or "").splitlines():
+        parts = line.split(" ", 1)
+        sha = parts[0].strip()
+        path = parts[1].strip() if len(parts) > 1 else ""
+        if not path or sha in seen:          # 提交/树对象没有路径（或路径重复）：跳过
+            continue
+        seen.add(sha)
+        out.append((sha, path))
+        if len(out) > MAX_PENDING_OBJECTS:
+            return None, f"待推送对象超过 {MAX_PENDING_OBJECTS} 个，无法逐个确认，拒绝推送"
+    return out, ""
 
+
+def scan_pending_push(base: Path, branch: str) -> list:
+    """扫「本次将要推送的新增提交」里的**全部历史对象**（不是端点 diff）。
+
+    为什么必须扫：归档治理可能先把含密钥的包**淘汰（删掉）**，之后工作区就看不见它了，
+    但这条提交仍在 `origin/<branch>..HEAD` 里，push 会把密钥原样带上去。
+    同理，"先提交含密钥的文件、再删掉/改成干净内容"也在这里被拦住。
+    """
+    objs, err = _pending_objects(base, branch)
+    if err:
+        return [("git", err)]                        # fail-closed
     hits = []
-    for rel in (x.strip() for x in p.stdout.splitlines()):
-        if not rel:
+    for sha, rel in objs:
+        low = rel.lower()
+        is_archive = low.endswith(ARCHIVE_SUFFIX)
+        if not (is_archive or any(low.endswith(s) for s in TEXT_SUFFIX)):
             continue
-        data = _git_blob(base, rel)                 # blob 是原始字节，二进制安全
+        data = _git_blob_sha(base, sha)              # blob 是原始字节，二进制安全
         if data is None:
+            hits.append((f"commit:{sha[:8]}:{rel}", "对象不可读（无法确认是否含密钥）"))
             continue
-        if rel.lower().endswith(ARCHIVE_SUFFIX):
-            _scan_tar_stream(io.BytesIO(data), f"commit:{rel}", hits)
-        elif any(rel.lower().endswith(s) for s in TEXT_SUFFIX):
+        if is_archive:
+            _scan_tar_stream(io.BytesIO(data), f"commit:{sha[:8]}:{rel}", hits)
+        else:
             label = _match_secret(data.decode("utf-8", "ignore"))
             if label:
-                hits.append((f"commit:{rel}", label))
+                hits.append((f"commit:{sha[:8]}:{rel}", label))
     return hits
 
 

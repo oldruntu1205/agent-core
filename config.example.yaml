@@ -52,7 +52,7 @@ context_policy:
   harness_trust: {}              # 显式覆盖 {执行器: trusted|restricted}
   restricted_harnesses: []       # 追加受限执行器（与 vault.inject.restricted_harnesses 取并集）
   restricted_max: public         # 受限执行器可收到的最高数据级（记忆类：画像/事实/项目笔记/笔记）
-  restricted_derived_max: internal  # 受限执行器可收到的最高数据级（子任务产出/审计材料）
+  restricted_derived_max: public  # 受限执行器可收到的最高数据级（子任务产出/审计材料）；抬到 internal = 显式授权
   enterprise_http_restricted: true  # enterprise 模式下 http_openai 自动视为受限
   path_levels: {}                # 覆盖默认路径分级，如 {"projects/": internal}
 harnesses:

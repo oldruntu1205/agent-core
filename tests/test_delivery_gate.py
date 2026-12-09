@@ -143,6 +143,9 @@ async def case_audit_reject_review_required():
         assert run.state == "review_required", run.state
         md = open(os.path.join(run.deliverable_path, "deliverable.md"), encoding="utf-8").read()
         assert "未达标项" in md and "不计为通过验收" in md, md[:400]
+        assert "质量验收未通过" in md, "交付报告必须写明未通过原因"
+        for b in run.delivery_blockers:
+            assert b in md, f"阻断原因没写进交付报告: {b}"
         # 控制台视图也要暴露三个状态
         api = ConsoleAPI(orch, cfg=TEAM)
         api.teams["gate-reject"] = {"id": "gate-reject", "goal": "g", "state": run.state,

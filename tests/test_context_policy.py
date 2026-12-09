@@ -225,10 +225,41 @@ async def case_derived_payloads():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def case_derived_default_public():
+    """L1 第二轮裁定：受限消费者默认只能拿 public 派生内容；internal 需**显式授权**。"""
+    tmp = tempfile.mkdtemp(prefix="ctx_derived_lvl_")
+    try:
+        legacy = {"restricted_harnesses": [RESTRICTED], "restricted_tags": ["public"]}
+        default_pol = ContextPolicy(legacy_inject=legacy)
+        assert default_pol.restricted_derived_max == "public", \
+            "默认派生级别必须是 public（L1 裁定）"
+
+        def task_with(level, text="产出正文"):
+            t = TeamTask("t1", "text", "写文案")
+            t.status = "done"
+            t.harness = TRUSTED
+            t.result = Result("t1", TRUSTED, True, text, 0.0, context_level=level)
+            return {"t1": t}
+
+        blocked = _fmt_parts(task_with("internal"), policy=default_pol, consumer=RESTRICTED)
+        assert REDACTED in blocked and "产出正文" not in blocked, blocked
+        allowed = _fmt_parts(task_with("public"), policy=default_pol, consumer=RESTRICTED)
+        assert "产出正文" in allowed, allowed
+
+        explicit = ContextPolicy({"restricted_derived_max": "internal"}, legacy_inject=legacy)
+        assert explicit.restricted_derived_max == "internal"
+        opened = _fmt_parts(task_with("internal"), policy=explicit, consumer=RESTRICTED)
+        assert "产出正文" in opened, "显式授权 internal 后应可跨域"
+        print("✅ 派生级别默认 public（internal 被拦）；显式配置 restricted_derived_max: internal 才放行")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     await case_vault_levels()
     await case_orchestrator_fallback()
     await case_derived_payloads()
+    await case_derived_default_public()
     print("\n✅ 跨 Harness 数据隔离用例全部通过（虚构敏感数据泄露次数 = 0）")
 
 

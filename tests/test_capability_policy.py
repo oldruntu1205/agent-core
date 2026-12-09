@@ -149,12 +149,49 @@ async def case_executor_identity_recorded():
         shutil.rmtree(base, ignore_errors=True)
 
 
+async def case_omitted_flags_dont_bypass():
+    """Q1（L1 第二轮）：needs_exec/needs_write **缺省或漏标**不能绕过能力约束。
+
+    规划模型漏标时，系统用确定性兜底补上（文本线索 → 需要写文件/需要执行），
+    再按能力选人；选不出来仍然 CAPABILITY_UNAVAILABLE。
+    """
+    from core.team import acceptance_needs_exec, text_needs_write
+    assert text_needs_write("把周报保存为 weekly.md", "") is True
+    assert text_needs_write("写一段说明", "") is False
+    assert acceptance_needs_exec(["测试通过"]) is True
+    assert acceptance_needs_exec(["正文不超过 40 字"]) is False
+
+    base = tempfile.mkdtemp(prefix="cap_omit_")
+    try:
+        # 计划里**没有**声明 needs_write，但 prompt 明确要落文件；office 岗只有纯文本执行器
+        plan = {"subtasks": [{"id": "t1", "role": "office",
+                              "prompt": "把下面这段保存为 weekly.md 文件", "deps": []}],
+                "acceptance": ["weekly.md 文件存在"], "deliverable": "周报"}
+        adapters = {"http": A("http", {"type": "http_openai"}),
+                    "ro": A("ro", {"type": "acp", "permission": {"allow_kinds": ["read"]}})}
+        orch = Orch(plan, adapters)
+        runner = TeamRunner(orch, {"commander": "http", "auditor": "ro",
+                                   "workers": {"office": ["http"]},
+                                   "deliverables_dir": base})
+        try:
+            await runner.run("写周报", run_id="cap-omit")
+        except CapabilityError as e:
+            assert e.code == "CAPABILITY_UNAVAILABLE", e
+        else:
+            raise AssertionError("漏标 needs_write 也必须被兜底拦下")
+        assert not os.path.isdir(os.path.join(base, "cap-omit"))
+        print("✅ 漏标不绕过：文本线索兜底补 needs_write → 仍按能力选人 → CAPABILITY_UNAVAILABLE")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 async def main():
     case_adapter_caps()
     case_meets_negative()
     case_select_unavailable()
     await case_dispatch_blocks_before_worker()
     await case_executor_identity_recorded()
+    await case_omitted_flags_dont_bypass()
     print("\n✅ 能力策略用例全部通过")
 
 
