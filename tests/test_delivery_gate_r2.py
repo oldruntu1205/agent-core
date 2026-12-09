@@ -328,6 +328,11 @@ def case_verify_classification():
     assert T.TeamRunner._classify_verify(ok, "Ran 1 test in 0.01s\n\nOK", 1, 0) == T.V_PASSED
     assert T.TeamRunner._classify_verify(ok, "3 passed in 0.4s", None, None) == T.V_PASSED
     assert T.TeamRunner._classify_verify(ok, "Tests: 5 passed, 5 total", None, None) == T.V_PASSED
+    # L1 第三轮反例
+    assert T.TeamRunner._classify_verify(ok, "0 passing (1ms)", None, None) == T.V_NO_TESTS
+    assert T.TeamRunner._classify_verify(ok, "Tests: 0 total", None, None) == T.V_NO_TESTS
+    assert T.TeamRunner._classify_verify(ok, "Ran 1 test\nFAILED (failures=1)", 1, 1) == T.V_FAILED
+    assert T.TeamRunner._classify_verify(ok, "3 passed, 1 failed", None, None) == T.V_FAILED
     assert T.TeamRunner._classify_verify(ok, "", 0, 0) == T.V_NO_TESTS
     assert T.TeamRunner._classify_verify(SimpleNamespace(exit=0, timed_out=False),
                                          "Ran 0 tests", 0, 0) == T.V_NO_TESTS

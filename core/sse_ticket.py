@@ -78,6 +78,9 @@ class TicketIssuer:
         self._purge_expired(now)
         if nonce in self._used:
             raise TicketError("票据已使用（一次性）")
+        # 兑换侧也守容量：预签发多张后逐张兑换，不能让池子超过上限（fail-closed）
+        if len(self._used) >= self.max_used:
+            raise TicketError("票据池已满，拒绝兑换（请稍后重试）")
         self._used[nonce] = float(exp)
 
 

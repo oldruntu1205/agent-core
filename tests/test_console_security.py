@@ -269,7 +269,17 @@ def case_ticket_pool_capacity():
     except TicketError:
         pass
     t2.issue("sse")            # 过期条目被清理，可以继续签发
-    print("✅ R2-SEC-02 票据池：满则拒签（不删未过期记录），已用票据不可重放")
+    # 预签发绕过：容量 1，先签发 2 张再兑换，第二张必须在兑换侧被拒
+    t3 = TicketIssuer(ttl=60, max_used=1)
+    a, b = t3.issue("sse"), t3.issue("sse")
+    t3.consume(a["ticket"], "sse")
+    try:
+        t3.consume(b["ticket"], "sse")
+    except TicketError as e:
+        assert "池" in str(e) or "满" in str(e), e
+    else:
+        raise AssertionError("兑换侧必须守容量（预签发不能绕过上限）")
+    print("✅ R2-SEC-02 票据池：满则拒签/拒兑（不删未过期记录），已用票据不可重放")
 
 
 def case_ticket_expiry_boundary():

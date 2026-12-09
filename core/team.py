@@ -594,15 +594,17 @@ def _render_verify(tasks: dict, limit: int = 700, policy=None,
     """
     rows, chunks = [], []
     for t in tasks.values():
-        level = policy.classify_result(t.result) if (policy is not None and t.result) else "internal"
+        fallback_level = policy.classify_result(t.result) if (policy is not None and t.result) else "internal"
         for v in t.verify:
             state = "通过" if v.get("ok") else "失败"
             tail = (v.get("tail") or "")[-limit:]
+            # 逐条用**记录时固化的等级**；缺失/非法 → secret（保守，不能按当前结果重定级）
+            level = v.get("level") or "secret"
             if policy is not None:
-                # 复核输出是**该子任务产出的派生数据**：按产出方的上下文级别过滤，
-                # 而不是一律当 internal（测试输出里可能回显私有记忆）
                 tail = policy.filter_text(tail, level, consumer, f"复核输出 {t.id}", derived=True)
                 chunks.append((tail, level))
+            else:
+                level = fallback_level
             counts = ""
             if v.get("tests_run") is not None:
                 counts = f" tests={v.get('tests_run')} failed={v.get('tests_failed')}"
@@ -862,40 +864,70 @@ class TeamRunner:
         return ran, failures
 
     @staticmethod
-    def _has_trusted_report(text: str) -> bool:
-        """无法解析用例数时，只有出现**可识别的测试报告签名**才算可信证据。
+    def _parse_report(text: str):
+        """从常见测试报告里解析 (执行数, 失败数)；认不出来返回 (None, None)。
 
-        覆盖：unittest 的 "Ran N tests"、pytest 的 "N passed"，npm/jest 的
-        "Tests:"/"passing"，cargo 的 "test result: ok"。普通提示（"all good"）不算。
+        覆盖 unittest("Ran N tests" / "FAILED (failures=1)")、pytest("N passed" / "N failed")、
+        mocha("N passing"/"N failing")、jest("Tests: N total")、cargo("test result: ok. ...")。
+        **零数量必须解析成 0**（"0 passing" 不能被当成"有报告"就通过）。
         """
         t = text or ""
-        patterns = (r"Ran\s+\d+\s+tests?", r"\b\d+\s+passed\b", r"\bpassing\b",
-                    r"Tests:\s*\d+", r"test result:\s*ok", r"\b\d+\s+passing\b")
-        return any(re.search(p, t, re.I) for p in patterns)
+        ran = failed = None
+
+        def _max(cur, val):
+            return val if cur is None else max(cur, val)
+
+        m = re.search(r"Ran\s+(\d+)\s+tests?", t, re.I)
+        if m:
+            ran = int(m.group(1))
+        m = re.search(r"FAILED\s*\(([^)]*)\)", t)
+        if m:
+            failed = _max(failed, sum(int(x) for x in re.findall(
+                r"(?:failures|errors)=(\d+)", m.group(1))))
+        for pat in (r"(\d+)\s+passed", r"(\d+)\s+passing"):
+            m = re.search(pat, t, re.I)
+            if m:
+                ran = _max(ran, int(m.group(1)))
+        for pat in (r"(\d+)\s+failed", r"(\d+)\s+failing"):
+            m = re.search(pat, t, re.I)
+            if m:
+                failed = _max(failed, int(m.group(1)))
+        m = re.search(r"Tests:\s*(\d+)\s+total", t, re.I)
+        if m:
+            ran = _max(ran, int(m.group(1)))
+        m = re.search(r"test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed", t, re.I)
+        if m:
+            ran = _max(ran, int(m.group(1)))
+            failed = _max(failed, int(m.group(2)))
+        return ran, failed
 
     @staticmethod
     def _classify_verify(rec, text: str, ran, failed) -> str:
         """把一次复核结果映射为验证状态（纯函数，便于单测）。
 
-        R2-P1-04 加严：
-        - 退出码缺失（None）→ ERROR（不能当成功）；
-        - 零测试（含 Python 3.12 的 exit=5）→ NO_TESTS；
-        - 无法解析用例数 → 只有出现可信报告签名才 PASSED，否则 NO_TESTS。
+        R2-P1-04 加严（L1 第三轮反例）：
+        - 退出码缺失（None）→ ERROR；
+        - **失败证据优先**：报告里出现失败数 > 0 就是 FAILED，即使退出码为 0；
+        - 零测试（含 Python 3.12 的 exit=5、mocha "0 passing"、jest "Tests: 0 total"）→ NO_TESTS；
+        - 无法解析执行数量 → NO_TESTS（只有可信报告签名不足以证明跑过用例）。
         """
         if getattr(rec, "timed_out", False):
             return V_TIMEOUT
         code = getattr(rec, "exit", None)
         if code is None:
             return V_ERROR
-        if ran == 0 and code in (0, 5):
-            return V_NO_TESTS
-        if code != 0:
-            return V_FAILED
+        parsed_ran, parsed_failed = TeamRunner._parse_report(text)
         if ran is None:
-            return V_PASSED if TeamRunner._has_trusted_report(text) else V_NO_TESTS
+            ran = parsed_ran
+        if failed is None:
+            failed = parsed_failed
+        if failed and failed > 0:
+            return V_FAILED
         if ran == 0:
             return V_NO_TESTS
-        return V_PASSED
+        if ran is None:
+            return V_NO_TESTS
+        return V_PASSED if code == 0 else V_FAILED
 
     async def _verify(self, t: TeamTask, timeout: float | None = None) -> None:
         """外部复核：系统自己执行检测到的测试命令，拿真实退出码 + 用例数量 + 报告尾部。
@@ -909,10 +941,13 @@ class TeamRunner:
             rec = await self.supervisor.run(cmd, cwd=wd, timeout=timeout, merge_stderr=True,
                                             env=self._verify_env(), label=f"verify:{t.id}")
             text = rec.out.decode("utf-8", "replace") if rec.out else rec.err_text()
-            ran, failed = self._parse_test_counts(text)
+            ran, failed = self._parse_report(text)
             state = self._classify_verify(rec, text, ran, failed)
+            # 每条复核记录**固化当轮的产出等级**：重做后当前结果可能变成 public，
+            # 但上一轮的私有日志仍必须按 private 过滤（L1 第三轮反例）
+            src_level = (self.policy.classify_result(t.result) if t.result else "secret")
             entry = {"cmd": " ".join(cmd), "exit": rec.exit, "ok": state == V_PASSED,
-                     "state": state, "round": t.rounds,
+                     "state": state, "round": t.rounds, "level": src_level,
                      "seconds": rec.seconds, "tests_run": ran, "tests_failed": failed,
                      "timed_out": rec.timed_out, "tree_reaped": rec.tree_reaped,
                      "tail": text[-1200:]}
@@ -1066,7 +1101,9 @@ class TeamRunner:
             data["harness"] = self.auditor
             data["cost"] = cost
             # 审计材料（含 checklist/证据/findings）的敏感级 = 各子任务产出的最高级
-            data["level"] = self._audit_level(run)
+            # 审计自身也可能注入私有记忆（其 Result.context_level 由编排层记录）：
+            # 必须与 worker 产出等级取最高，否则"worker public + auditor private"会被低估
+            data["level"] = combine(self._audit_level(run), r.context_level or "public")
             run.audit_level = data["level"]
             missing = self._missing_acceptance(run, data)
             if missing:

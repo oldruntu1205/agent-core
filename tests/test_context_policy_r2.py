@@ -51,10 +51,12 @@ class EgressOrch:
     """模拟编排层安全出口：真正执行 check_egress，并记录每一次发送。"""
 
     def __init__(self, policy, *, plan, work_out, audit_out, work_ok=True,
-                 work_error=None, work_level="private"):
+                 work_error=None, work_level="private", audit_ctx_level=None):
         self.policy = policy
         self.plan, self.work_out, self.audit_out = plan, work_out, audit_out
         self.work_ok, self.work_error, self.work_level = work_ok, work_error, work_level
+        # 审计自身注入的上下文等级（模拟 trusted auditor 读到了私有记忆）
+        self.audit_ctx_level = audit_ctx_level
         self.sent = []            # (harness, purpose, prompt, level, allowed)
         self.vault = type("V", (), {"write": staticmethod(self._write)})()
         # TeamRunner 需要看适配器集合来判定能力；用与真实配置一致的假适配器
@@ -89,6 +91,8 @@ class EgressOrch:
                    out, 0.0, self.work_error if (task.purpose == "team_work" and not self.work_ok) else None,
                    cost=0.001)
         r.context_level = self.work_level if task.purpose == "team_work" else level
+        if task.purpose == "team_audit" and self.audit_ctx_level:
+            r.context_level = self.audit_ctx_level
         return r
 
     def prompts_for(self, harness):
@@ -366,6 +370,52 @@ async def case_mixed_level_parts():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+async def case_audit_own_context_level():
+    """L1 反例：worker 产出 public，但审计自身注入了 private 记忆 → 审计等级必须取最高。"""
+    base = tempfile.mkdtemp(prefix="r2_audctx_")
+    try:
+        pol = policy_for(derived_max="internal")
+        orch = EgressOrch(pol, plan=plan_for(), work_out="公开产出",
+                          audit_out=audit(evidence=AUDIT_EVIDENCE),
+                          work_level="public", audit_ctx_level="private")
+        run = await TeamRunner(orch, team_cfg(base, RESTRICTED, TRUSTED, TRUSTED)).run(
+            "目标", run_id="r2-audctx")
+        assert (run.audit or {}).get("level") == "private", run.audit.get("level")
+        prompts = [p for h, purpose, p, _lvl, ok in orch.sent
+                   if h == RESTRICTED and purpose == "team_deliver" and ok]
+        assert prompts and AUDIT_EVIDENCE not in prompts[0], "审计自身私有上下文被外发"
+        print("✅ L1 反例：审计自身 context_level=private 被并入审计等级，受限 Commander 收不到")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+async def case_historical_verify_levels():
+    """L1 反例：历史复核日志按**记录时**的等级过滤，不随当前结果重定级。"""
+    tmp = tempfile.mkdtemp(prefix="r2_hist_")
+    try:
+        from core.team import _render_verify
+        pol = policy_for(derived_max="internal")
+        t = TeamTask("t1", "text", "任务")
+        t.status = "done"
+        t.harness = TRUSTED
+        t.result = Result("t1", TRUSTED, True, "当前产出是公开的", 0.0, context_level="public")
+        t.verify = [
+            {"cmd": "test", "exit": 0, "ok": True, "state": "passed", "round": 0,
+             "level": "private", "tail": TEST_LOG},
+            {"cmd": "test", "exit": 0, "ok": True, "state": "passed", "round": 1,
+             "level": "public", "tail": "公开日志"},
+            {"cmd": "old", "exit": 0, "ok": True, "state": "passed", "round": 1,
+             "tail": "缺等级的旧记录 " + ERROR_TEXT},
+        ]
+        text, level = _render_verify({"t1": t}, policy=pol, consumer=RESTRICTED)
+        assert TEST_LOG not in text, "历史 private 日志被按当前的 public 重定级后外发"
+        assert ERROR_TEXT not in text, "缺等级的旧记录必须保守处理（secret）"
+        assert "公开日志" in text
+        print("✅ L1 反例：历史复核日志逐条按记录等级过滤，缺失等级按 secret 保守处理")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 async def main():
     await case_private_audit_to_restricted_commander()
     await case_private_test_log()
@@ -376,6 +426,8 @@ async def main():
     await case_planner_dep_level()
     await case_model_declared_level_ignored()
     await case_mixed_level_parts()
+    await case_audit_own_context_level()
+    await case_historical_verify_levels()
     print("\n✅ R2-P0-01 派生数据跨域收口用例全部通过（泄露 0）")
 
 
