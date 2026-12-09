@@ -75,6 +75,15 @@ def main() -> int:
     if not run(["-m", "core.config_guard", "config.example.yaml", "--mode", "personal"],
                "config_guard (personal)"):
         failed.append("config_guard")
+    if not run(["-m", "core.config_guard", "config.enterprise.example.yaml", "--mode", "enterprise"],
+               "config_guard (enterprise)"):
+        failed.append("config_guard-enterprise")
+    # 部署侧跑门禁时：用 AGENT_CORE_CONFIG 指定的那份配置按企业模式再自检一次
+    deploy_cfg = os.environ.get("AGENT_CORE_CONFIG")
+    if deploy_cfg:
+        if not run(["-m", "core.config_guard", deploy_cfg, "--mode", "enterprise"],
+                   f"config_guard (deploy: {os.path.basename(deploy_cfg)})"):
+            failed.append("config_guard-deploy")
 
     print()
     if failed:

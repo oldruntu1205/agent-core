@@ -65,12 +65,13 @@ def validate_id(value, field: str = "id") -> str:
         raise PathSecurityError(f"{field} 不能包含父目录引用（..）: {s!r}")
     if not ID_RE.match(s):
         raise PathSecurityError(f"{field} 含非法字符（仅允许字母数字 . _ -）: {s!r}")
-    if _is_windows():
-        if s.endswith(".") or s.endswith(" "):
-            raise PathSecurityError(f"{field} 不能以点或空格结尾（Windows 会改写）: {s!r}")
-        base = s.split(".", 1)[0].upper()
-        if base in _WIN_RESERVED:
-            raise PathSecurityError(f"{field} 是 Windows 保留设备名: {s!r}")
+    # 保留名/结尾点空格按 Windows 规则**在所有平台**校验：同一份计划在 Win/Linux 上必须
+    # 得到同样的接受/拒绝结论（否则 CI 与本地行为不一致，归档包名也会因平台而异）。
+    if s.endswith(".") or s.endswith(" "):
+        raise PathSecurityError(f"{field} 不能以点或空格结尾（Windows 会改写）: {s!r}")
+    base = s.split(".", 1)[0].upper()
+    if base in _WIN_RESERVED:
+        raise PathSecurityError(f"{field} 是 Windows 保留设备名: {s!r}")
     return s
 
 

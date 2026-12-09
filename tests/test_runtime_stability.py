@@ -280,8 +280,42 @@ async def case_call_direct_limits():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def case_config_source():
+    """配置来源：显式参数 > AGENT_CORE_CONFIG > config.yaml；干净仓库退回 example。
+
+    这条很重要：`config.yaml` 不入库，CI/新克隆里不存在。没有回退时，
+    `archivectl --verify` / `backup --check` / `config_guard` 在干净仓库会直接
+    FileNotFoundError，门禁"红"却不是用例失败。
+    """
+    from core.orchestrator import load_config
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tmp = tempfile.mkdtemp(prefix="stab_cfg_")
+    cwd0 = os.getcwd()
+    env0 = os.environ.pop("AGENT_CORE_CONFIG", None)
+    try:
+        import shutil as _sh
+        _sh.copy(os.path.join(root, "config.example.yaml"), os.path.join(tmp, "config.example.yaml"))
+        os.chdir(tmp)
+        cfg = load_config()                      # 没有 config.yaml → example
+        assert cfg.get("harnesses"), "回退 example 失败"
+        custom = os.path.join(tmp, "custom.yaml")
+        with open(custom, "w", encoding="utf-8") as f:
+            f.write("marker: custom\nharnesses: {}\n")
+        os.environ["AGENT_CORE_CONFIG"] = custom
+        assert load_config()["marker"] == "custom", "环境变量覆盖失败"
+        assert load_config(custom)["marker"] == "custom"
+        print("✅ 配置来源：AGENT_CORE_CONFIG 覆盖生效；无 config.yaml 时回退 example")
+    finally:
+        os.chdir(cwd0)
+        os.environ.pop("AGENT_CORE_CONFIG", None)
+        if env0 is not None:
+            os.environ["AGENT_CORE_CONFIG"] = env0
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     case_single_subtask_billing()
+    case_config_source()
     await case_backup_queue()
     case_deliverable_path_resolution()
     case_memory_lifecycle()

@@ -31,9 +31,19 @@ def read_dotenv(path: str) -> dict:
         pass
     return out
 
-def load_config(path="config.yaml") -> dict:
+def load_config(path: str | None = None) -> dict:
     """config.yaml 里的 ${VAR} 先查真实环境变量，再查同目录 .env。
-    这样密钥可以放在 .env 里，不必重启已经跑起来的进程（如 DSH / serve）。"""
+    这样密钥可以放在 .env 里，不必重启已经跑起来的进程（如 DSH / serve）。
+
+    配置来源优先级：显式参数 > 环境变量 `AGENT_CORE_CONFIG` > `config.yaml`。
+    没有 `config.yaml`（它不入库，新克隆/CI 上不存在）时退回 `config.example.yaml`，
+    否则 `archivectl` / `backup --check` / `config_guard` 在干净仓库里会直接 FileNotFoundError。
+    """
+    path = path or os.environ.get("AGENT_CORE_CONFIG") or "config.yaml"
+    if not os.path.isfile(path) and os.path.basename(path) == "config.yaml" \
+            and os.path.isfile("config.example.yaml"):
+        path = "config.example.yaml"
+        log.warning("没有 config.yaml（本机配置不入库），本次使用 config.example.yaml")
     raw = open(path, encoding="utf-8").read()
     base = os.path.dirname(os.path.abspath(path)) or "."
     env = read_dotenv(os.path.join(base, ".env"))
