@@ -51,12 +51,14 @@ class EgressOrch:
     """模拟编排层安全出口：真正执行 check_egress，并记录每一次发送。"""
 
     def __init__(self, policy, *, plan, work_out, audit_out, work_ok=True,
-                 work_error=None, work_level="private", audit_ctx_level=None):
+                 work_error=None, work_level="private", audit_ctx_level=None,
+                 audit_fail=False):
         self.policy = policy
         self.plan, self.work_out, self.audit_out = plan, work_out, audit_out
         self.work_ok, self.work_error, self.work_level = work_ok, work_error, work_level
         # 审计自身注入的上下文等级（模拟 trusted auditor 读到了私有记忆）
         self.audit_ctx_level = audit_ctx_level
+        self.audit_fail = audit_fail
         self.sent = []            # (harness, purpose, prompt, level, allowed)
         self.vault = type("V", (), {"write": staticmethod(self._write)})()
         # TeamRunner 需要看适配器集合来判定能力；用与真实配置一致的假适配器
@@ -79,6 +81,11 @@ class EgressOrch:
             return Result(task.id, task.harness, False, "", 0.0,
                           f"SENSITIVITY_BLOCKED: {e}", sensitivity=level)
         self.sent.append((task.harness, task.purpose, task.prompt, level, True))
+        if task.purpose == "team_audit" and self.audit_fail:
+            r = Result(task.id, task.harness, False, "", 0.0,
+                       f"audit crashed: {AUDIT_EVIDENCE}", cost=0.001)
+            r.context_level = self.audit_ctx_level or level
+            return r
         if task.purpose == "team_plan":
             out = json.dumps(self.plan, ensure_ascii=False)
         elif task.purpose == "team_audit":
@@ -416,6 +423,26 @@ async def case_historical_verify_levels():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+async def case_audit_failure_path_level():
+    """L1 反例：审计两次都失败时，其私有错误文本也不得外发（等级仍按累计值）。"""
+    base = tempfile.mkdtemp(prefix="r2_audfail_")
+    try:
+        pol = policy_for(derived_max="internal")
+        orch = EgressOrch(pol, plan=plan_for(), work_out="公开产出",
+                          audit_out=audit(), work_level="public",
+                          audit_ctx_level="private", audit_fail=True)
+        run = await TeamRunner(orch, team_cfg(base, RESTRICTED, TRUSTED, TRUSTED)).run(
+            "目标", run_id="r2-audfail")
+        assert (run.audit or {}).get("audit_failed") is True
+        assert (run.audit or {}).get("level") == "private", run.audit.get("level")
+        prompts = [p for h, purpose, p, _lvl, ok in orch.sent
+                   if h == RESTRICTED and purpose == "team_deliver" and ok]
+        assert prompts and AUDIT_EVIDENCE not in prompts[0], "审计失败错误文本被外发"
+        print("✅ L1 反例：审计失败路径累计等级（private），私有错误文本不外发")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
 async def main():
     await case_private_audit_to_restricted_commander()
     await case_private_test_log()
@@ -428,6 +455,7 @@ async def main():
     await case_mixed_level_parts()
     await case_audit_own_context_level()
     await case_historical_verify_levels()
+    await case_audit_failure_path_level()
     print("\n✅ R2-P0-01 派生数据跨域收口用例全部通过（泄露 0）")
 
 

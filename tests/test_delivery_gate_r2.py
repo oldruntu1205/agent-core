@@ -333,6 +333,12 @@ def case_verify_classification():
     assert T.TeamRunner._classify_verify(ok, "Tests: 0 total", None, None) == T.V_NO_TESTS
     assert T.TeamRunner._classify_verify(ok, "Ran 1 test\nFAILED (failures=1)", 1, 1) == T.V_FAILED
     assert T.TeamRunner._classify_verify(ok, "3 passed, 1 failed", None, None) == T.V_FAILED
+    # L1 第四轮反例：调用方传入 failed=0 不能掩盖文本里的失败证据
+    assert T.TeamRunner._classify_verify(ok, "1 passed, 1 failed", 1, 0) == T.V_FAILED
+    # 多段 cargo 报告：第一段 ok、第二段 FAILED
+    multi = ("test result: ok. 1 passed; 0 failed; 0 ignored\n"
+             "test result: FAILED. 0 passed; 1 failed; 0 ignored")
+    assert T.TeamRunner._classify_verify(ok, multi, None, None) == T.V_FAILED
     assert T.TeamRunner._classify_verify(ok, "", 0, 0) == T.V_NO_TESTS
     assert T.TeamRunner._classify_verify(SimpleNamespace(exit=0, timed_out=False),
                                          "Ran 0 tests", 0, 0) == T.V_NO_TESTS

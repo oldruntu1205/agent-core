@@ -865,51 +865,49 @@ class TeamRunner:
 
     @staticmethod
     def _parse_report(text: str):
-        """从常见测试报告里解析 (执行数, 失败数)；认不出来返回 (None, None)。
+        """从**全部**测试报告段解析 (执行数, 失败数)；认不出来返回 (None, None)。
 
-        覆盖 unittest("Ran N tests" / "FAILED (failures=1)")、pytest("N passed" / "N failed")、
-        mocha("N passing"/"N failing")、jest("Tests: N total")、cargo("test result: ok. ...")。
-        **零数量必须解析成 0**（"0 passing" 不能被当成"有报告"就通过）。
+        必须扫描所有匹配（多段 cargo / 多行摘要），任一段出现失败就取到失败数；
+        零数量必须解析成 0（"0 passing" 不能被当成"有报告"就通过）。
         """
         t = text or ""
-        ran = failed = None
+        ran_vals, failed_vals = [], []
 
-        def _max(cur, val):
-            return val if cur is None else max(cur, val)
+        def _collect(pattern, target):
+            for m in re.finditer(pattern, t, re.I):
+                try:
+                    target.append(int(m.group(1)))
+                except (TypeError, ValueError):
+                    continue
 
-        m = re.search(r"Ran\s+(\d+)\s+tests?", t, re.I)
-        if m:
-            ran = int(m.group(1))
-        m = re.search(r"FAILED\s*\(([^)]*)\)", t)
-        if m:
-            failed = _max(failed, sum(int(x) for x in re.findall(
-                r"(?:failures|errors)=(\d+)", m.group(1))))
-        for pat in (r"(\d+)\s+passed", r"(\d+)\s+passing"):
-            m = re.search(pat, t, re.I)
-            if m:
-                ran = _max(ran, int(m.group(1)))
-        for pat in (r"(\d+)\s+failed", r"(\d+)\s+failing"):
-            m = re.search(pat, t, re.I)
-            if m:
-                failed = _max(failed, int(m.group(1)))
-        m = re.search(r"Tests:\s*(\d+)\s+total", t, re.I)
-        if m:
-            ran = _max(ran, int(m.group(1)))
-        m = re.search(r"test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed", t, re.I)
-        if m:
-            ran = _max(ran, int(m.group(1)))
-            failed = _max(failed, int(m.group(2)))
+        _collect(r"Ran\s+(\d+)\s+tests?", ran_vals)
+        _collect(r"(\d+)\s+passed", ran_vals)
+        _collect(r"(\d+)\s+passing", ran_vals)
+        _collect(r"Tests:\s*(\d+)\s+total", ran_vals)
+        # unittest 的 FAILED (failures=1, errors=0)
+        for m in re.finditer(r"FAILED\s*\(([^)]*)\)", t):
+            for v in re.findall(r"(?:failures|errors)=(\d+)", m.group(1)):
+                failed_vals.append(int(v))
+        _collect(r"(\d+)\s+failed", failed_vals)
+        _collect(r"(\d+)\s+failing", failed_vals)
+        # cargo：可能有多段（每个测试二进制一段）
+        for m in re.finditer(r"test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed", t, re.I):
+            ran_vals.append(int(m.group(1)))
+            failed_vals.append(int(m.group(2)))
+        ran = max(ran_vals) if ran_vals else None
+        failed = max(failed_vals) if failed_vals else None
         return ran, failed
 
     @staticmethod
     def _classify_verify(rec, text: str, ran, failed) -> str:
         """把一次复核结果映射为验证状态（纯函数，便于单测）。
 
-        R2-P1-04 加严（L1 第三轮反例）：
+        R2-P1-04 加严（L1 第三/四轮反例）：
         - 退出码缺失（None）→ ERROR；
-        - **失败证据优先**：报告里出现失败数 > 0 就是 FAILED，即使退出码为 0；
-        - 零测试（含 Python 3.12 的 exit=5、mocha "0 passing"、jest "Tests: 0 total"）→ NO_TESTS；
-        - 无法解析执行数量 → NO_TESTS（只有可信报告签名不足以证明跑过用例）。
+        - **失败证据优先且取最大值**：文本里出现任何失败的迹象都判 FAILED，
+          即使调用方传入的 failed=0、退出码=0；
+        - 零测试（含 exit=5、mocha "0 passing"、jest "Tests: 0 total"）→ NO_TESTS；
+        - 无法解析执行数量 → NO_TESTS。
         """
         if getattr(rec, "timed_out", False):
             return V_TIMEOUT
@@ -917,10 +915,10 @@ class TeamRunner:
         if code is None:
             return V_ERROR
         parsed_ran, parsed_failed = TeamRunner._parse_report(text)
-        if ran is None:
-            ran = parsed_ran
-        if failed is None:
-            failed = parsed_failed
+        if parsed_ran is not None:
+            ran = parsed_ran if ran is None else max(ran, parsed_ran)
+        if parsed_failed is not None:
+            failed = parsed_failed if failed is None else max(failed, parsed_failed)
         if failed and failed > 0:
             return V_FAILED
         if ran == 0:
@@ -1068,7 +1066,7 @@ class TeamRunner:
         # 过滤**之后**重新定级：`_render_*` 返回的是"实际保留内容"的最高级，
         # 混合等级（私有被脱敏、内部保留）不会被算成 public（L1 混合等级风险）
         audit_sensitivity = combine(parts_level, verify_level)
-        cost, last_err = 0.0, None
+        cost, last_err, seen_level = 0.0, None, "public"
         # 审计自身失败（执行失败 / 输出不可解析）不等于任务不合格：
         # 先重试一次审计；仍不行就记 blocker 并如实交付，不拿 worker 顶罪
         for _ in range(2):
@@ -1076,6 +1074,9 @@ class TeamRunner:
                                  sensitivity=audit_sensitivity,
                                  derived_from=[f"task-outputs:{material_level}"])
             cost += r.cost
+            # 失败调用也可能带着审计自身的私有上下文（其 Result.context_level 由编排层记录），
+            # 必须累计，成功/失败分支统一使用（L1 第四轮反例）
+            seen_level = combine(seen_level, r.context_level or "public")
             if not r.ok:
                 last_err = r.error
                 continue
@@ -1103,7 +1104,7 @@ class TeamRunner:
             # 审计材料（含 checklist/证据/findings）的敏感级 = 各子任务产出的最高级
             # 审计自身也可能注入私有记忆（其 Result.context_level 由编排层记录）：
             # 必须与 worker 产出等级取最高，否则"worker public + auditor private"会被低估
-            data["level"] = combine(self._audit_level(run), r.context_level or "public")
+            data["level"] = combine(self._audit_level(run), seen_level)
             run.audit_level = data["level"]
             missing = self._missing_acceptance(run, data)
             if missing:
@@ -1135,7 +1136,7 @@ class TeamRunner:
                 log.warning("[%s] 确定性闸门拒绝通过：%s", run.id, "；".join(blockers))
             self._rid = run.id
             return data
-        run.audit_level = self._audit_level(run)
+        run.audit_level = combine(self._audit_level(run), seen_level)
         return {"verdict": "reject", "harness": self.auditor, "cost": cost,
                 "audit_failed": True, "checklist": [], "level": run.audit_level,
                 "findings": [{"severity": "blocker",
