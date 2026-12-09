@@ -29,9 +29,10 @@ class TicketIssuer:
     否则被移除的 nonce 对应票据就可重放（L1 反例）。
     """
 
-    def __init__(self, ttl: int = 30, max_used: int = 10000):
+    def __init__(self, ttl: int = 30, max_used: int = 10000, clock=None):
         self.ttl = int(ttl)
         self.max_used = max(1, int(max_used))
+        self._clock = clock or time.time          # 可注入（测试用固定时钟）
         self._secret = secrets.token_bytes(32)
         self._used: dict[str, float] = {}       # nonce -> 过期时间戳
 
@@ -44,7 +45,7 @@ class TicketIssuer:
             self._used.pop(n, None)
 
     def issue(self, scope: str = "sse") -> dict:
-        now = time.time()
+        now = self._clock()
         self._purge_expired(now)
         if len(self._used) >= self.max_used:
             # 有效期内的已用票据太多：拒绝签发，而不是删记录腾位置
@@ -71,8 +72,8 @@ class TicketIssuer:
             exp = int(exp_s)
         except ValueError:
             raise TicketError("票据过期时间非法")
-        now = time.time()
-        if now > exp:
+        now = self._clock()
+        if now >= exp:
             raise TicketError("票据已过期")
         self._purge_expired(now)
         if nonce in self._used:

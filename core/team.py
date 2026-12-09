@@ -26,7 +26,7 @@ from core.models import ExecutionConstraints, Task, Result
 from core.planner import fill
 from core.archive import govern
 from core.capability import CapabilityError, CapabilityPolicy, DEFAULT_ROLE_REQ
-from core.context_policy import ContextPolicy
+from core.context_policy import ContextPolicy, combine
 from core import paths as pathsec
 from core.plan_validator import PlanValidationError, validate_plan
 from core.supervisor import ProcessSupervisor
@@ -583,12 +583,16 @@ def parse_audit(text: str) -> dict:
     return _parse_audit_lines(t)
 
 
-def _fmt_verify(tasks: dict, limit: int = 700, policy=None, consumer=None) -> str:
-    """把系统执行的复核结果渲染成审计输入（这是"事实"，不是模型自述）
+def _render_verify(tasks: dict, limit: int = 700, policy=None,
+                   consumer=None) -> tuple[str, str]:
+    """渲染复核结果，返回 (文本, **保留内容的最高级**)。
 
-    P0-01：复核尾部可能带出被测试数据/路径里的私有内容，交给受限执行器前按消费者过滤。
+    L1 提出的"混合等级"风险：如果只按"过滤前的最高级"给整段定级，私有段被脱敏、
+    内部段仍保留时，整体会被算成 private → 对"只允许 internal"的消费者整段被丢；
+    反过来若按 public 算，保留的 internal 段就会被非法发出去。
+    所以逐段记录等级，用 `effective_level()` 计算**实际留下的内容**的等级。
     """
-    rows = []
+    rows, chunks = [], []
     for t in tasks.values():
         level = policy.classify_result(t.result) if (policy is not None and t.result) else "internal"
         for v in t.verify:
@@ -598,30 +602,44 @@ def _fmt_verify(tasks: dict, limit: int = 700, policy=None, consumer=None) -> st
                 # 复核输出是**该子任务产出的派生数据**：按产出方的上下文级别过滤，
                 # 而不是一律当 internal（测试输出里可能回显私有记忆）
                 tail = policy.filter_text(tail, level, consumer, f"复核输出 {t.id}", derived=True)
+                chunks.append((tail, level))
             counts = ""
             if v.get("tests_run") is not None:
                 counts = f" tests={v.get('tests_run')} failed={v.get('tests_failed')}"
             rows.append(f"- [{t.id}] `{v.get('cmd')}` → exit={v.get('exit')}（{state}）"
                         f"{v.get('seconds')}s{counts}\n  输出尾部:\n{tail}")
-    return "\n".join(rows) if rows else "（本次没有触发外部复核：未检测到测试文件，或该任务不需要自验证）"
+    text = "\n".join(rows) if rows else \
+        "（本次没有触发外部复核：未检测到测试文件，或该任务不需要自验证）"
+    level_out = policy.effective_level(chunks, consumer) if policy is not None else "internal"
+    return text, level_out
 
 
-def _fmt_parts(tasks: dict, limit: int = 3000, policy=None, consumer=None) -> str:
-    """把各任务产出渲染成下游输入（审计材料 / 交付汇总）。
+def _fmt_verify(tasks: dict, limit: int = 700, policy=None, consumer=None) -> str:
+    return _render_verify(tasks, limit=limit, policy=policy, consumer=consumer)[0]
 
-    P0-01：产出的敏感级别由 `Result.context_level` 决定（受信域里注入过私有记忆的产出
-    就是 private），受限消费者只拿得到标记，不会被整段塞进 prompt。
-    """
-    out = []
+
+def _render_parts(tasks: dict, limit: int = 3000, policy=None,
+                  consumer=None) -> tuple[str, str]:
+    """渲染各任务产出，返回 (文本, 保留内容的最高级)（理由同 `_render_verify`）。"""
+    out, chunks = [], []
     for t in tasks.values():
         body = (t.result.output if t.result and t.result.ok else
                 (t.result.error if t.result else "未执行")) or ""
         body = body[:limit]
+        level = "internal"
         if policy is not None:
             level = policy.classify_result(t.result) if t.result else "internal"
             body = policy.filter_text(body, level, consumer, f"子任务 {t.id} 产出", derived=True)
+            chunks.append((body, level))
         out.append(f"### {t.id}（角色 {t.role} / {t.harness or '-'} / {t.status}）\n{t.prompt}\n\n产出:\n{body}")
-    return "\n\n".join(out)
+    text = "\n\n".join(out)
+    level_out = policy.effective_level(chunks, consumer) if policy is not None else "internal"
+    return text, level_out
+
+
+def _fmt_parts(tasks: dict, limit: int = 3000, policy=None, consumer=None) -> str:
+    """兼容旧调用：只要文本。需要定级请用 `_render_parts`。"""
+    return _render_parts(tasks, limit=limit, policy=policy, consumer=consumer)[0]
 
 
 def _norm_text(s) -> str:
@@ -843,6 +861,42 @@ class TeamRunner:
                 failures = int(m.group(1))
         return ran, failures
 
+    @staticmethod
+    def _has_trusted_report(text: str) -> bool:
+        """无法解析用例数时，只有出现**可识别的测试报告签名**才算可信证据。
+
+        覆盖：unittest 的 "Ran N tests"、pytest 的 "N passed"，npm/jest 的
+        "Tests:"/"passing"，cargo 的 "test result: ok"。普通提示（"all good"）不算。
+        """
+        t = text or ""
+        patterns = (r"Ran\s+\d+\s+tests?", r"\b\d+\s+passed\b", r"\bpassing\b",
+                    r"Tests:\s*\d+", r"test result:\s*ok", r"\b\d+\s+passing\b")
+        return any(re.search(p, t, re.I) for p in patterns)
+
+    @staticmethod
+    def _classify_verify(rec, text: str, ran, failed) -> str:
+        """把一次复核结果映射为验证状态（纯函数，便于单测）。
+
+        R2-P1-04 加严：
+        - 退出码缺失（None）→ ERROR（不能当成功）；
+        - 零测试（含 Python 3.12 的 exit=5）→ NO_TESTS；
+        - 无法解析用例数 → 只有出现可信报告签名才 PASSED，否则 NO_TESTS。
+        """
+        if getattr(rec, "timed_out", False):
+            return V_TIMEOUT
+        code = getattr(rec, "exit", None)
+        if code is None:
+            return V_ERROR
+        if ran == 0 and code in (0, 5):
+            return V_NO_TESTS
+        if code != 0:
+            return V_FAILED
+        if ran is None:
+            return V_PASSED if TeamRunner._has_trusted_report(text) else V_NO_TESTS
+        if ran == 0:
+            return V_NO_TESTS
+        return V_PASSED
+
     async def _verify(self, t: TeamTask, timeout: float | None = None) -> None:
         """外部复核：系统自己执行检测到的测试命令，拿真实退出码 + 用例数量 + 报告尾部。
 
@@ -856,21 +910,7 @@ class TeamRunner:
                                             env=self._verify_env(), label=f"verify:{t.id}")
             text = rec.out.decode("utf-8", "replace") if rec.out else rec.err_text()
             ran, failed = self._parse_test_counts(text)
-            # 验证状态（D2）：零测试 ≠ 通过。
-            # 注意：Python 3.12 的 `unittest discover` 在"没有跑到任何用例"时返回 **exit=5**
-            # （3.10 是 0）——所以必须先按"实测用例数=0"判定，再按退出码判失败。
-            if rec.timed_out:
-                state = V_TIMEOUT
-            elif ran == 0 and rec.exit in (0, 5):
-                state = V_NO_TESTS
-            elif rec.exit not in (0, None):
-                state = V_FAILED
-            elif ran == 0:
-                state = V_NO_TESTS
-            elif ran is None:
-                state = V_PASSED if text.strip() else V_NO_TESTS
-            else:
-                state = V_PASSED
+            state = self._classify_verify(rec, text, ran, failed)
             entry = {"cmd": " ".join(cmd), "exit": rec.exit, "ok": state == V_PASSED,
                      "state": state, "round": t.rounds,
                      "seconds": rec.seconds, "tests_run": ran, "tests_failed": failed,
@@ -985,13 +1025,14 @@ class TeamRunner:
 
     async def _audit(self, run: TeamRun) -> dict:
         material_level = self._audit_level(run)
-        parts = _fmt_parts(run.tasks, policy=self.policy, consumer=self.auditor)
-        verify_txt = _fmt_verify(run.tasks, policy=self.policy, consumer=self.auditor)
+        parts, parts_level = _render_parts(run.tasks, policy=self.policy, consumer=self.auditor)
+        verify_txt, verify_level = _render_verify(run.tasks, policy=self.policy,
+                                                  consumer=self.auditor)
         q = fill(AUDIT_PROMPT, goal=run.goal, acceptance="\n".join(f"- {a}" for a in run.acceptance),
                  parts=parts, deliverable=run.deliverable, verify=verify_txt)
-        # 过滤**之后**重新定级：被替换成 REDACTED 的材料不再抬高等级（R2-P0-01）
-        audit_sensitivity = self.policy.effective_level(
-            [(parts, material_level), (verify_txt, material_level)], self.auditor)
+        # 过滤**之后**重新定级：`_render_*` 返回的是"实际保留内容"的最高级，
+        # 混合等级（私有被脱敏、内部保留）不会被算成 public（L1 混合等级风险）
+        audit_sensitivity = combine(parts_level, verify_level)
         cost, last_err = 0.0, None
         # 审计自身失败（执行失败 / 输出不可解析）不等于任务不合格：
         # 先重试一次审计；仍不行就记 blocker 并如实交付，不拿 worker 顶罪
@@ -1166,15 +1207,18 @@ class TeamRunner:
         # R2-P0-01：审计报告/checklist/findings 可能引用私有文件、内部结果与测试日志，
         # 必须与子任务产出走**同一套**分级与跨域过滤（历史实现直接 json.dumps 后原样发出）。
         material_level = self._audit_level(run)
-        from core.context_policy import combine as _combine
-        audit_level = _combine(material_level, (run.audit or {}).get("level") or "public")
-        parts = _fmt_parts(run.tasks, policy=self.policy, consumer=self.commander)
+        parts, parts_level = _render_parts(run.tasks, policy=self.policy,
+                                           consumer=self.commander)
         audit_raw = json.dumps({k: v for k, v in (run.audit or {}).items() if k != "cost"},
                                ensure_ascii=False, indent=2)
+        # 等级只能由可信代码决定（模型自报的 level 已在 _audit 里丢弃），且与材料等级取最高
+        audit_level = combine(material_level, (run.audit or {}).get("level") or "public")
         audit_txt = self.policy.filter_text(audit_raw, audit_level, self.commander,
                                             "审计报告", derived=True)
-        deliver_sensitivity = self.policy.effective_level(
-            [(parts, material_level), (audit_txt, audit_level)], self.commander)
+        # 审计块被整段替换 → 不再抬高等级；否则按其真实等级计入（混合等级不被低估）
+        audit_included = ("public" if not self.policy.allows_derived(self.commander, audit_level)
+                          else audit_level)
+        deliver_sensitivity = combine(parts_level, audit_included)
         r = await self._call(self.commander,
                              fill(DELIVER_PROMPT, goal=goal, deliverable=run.deliverable,
                                   parts=parts, audit=audit_txt), "team_deliver",

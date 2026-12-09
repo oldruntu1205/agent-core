@@ -160,11 +160,22 @@ def case_config_structured():
         cfg4 = minimal_cfg(tmp, context_policy={"mode": "enterprise"},
                            security={"approval": "required"},
                            harnesses={"a": {"type": "acp", "enabled": True, "cmd": ["x"],
+                                            "sandbox": {"mode": "workspace-write",
+                                                        "verified_at": "2026-12-10T00:00:00"},
                                             "permission": {"allow_kinds": ["read", "edit"],
                                                            "allow_roots": ["/srv/ro"],
                                                            "write_roots": ["/srv/rw"]}}})
         errs4 = [f for f in audit_config(cfg4, "enterprise") if f["level"] == "error"]
         assert any("write_roots" in f["message"] for f in errs4), errs4
+        # 4b) 可写 ACP 缺 sandbox.mode → 拒绝（不能默认按 workspace-write 放行）
+        cfg4b = minimal_cfg(tmp, context_policy={"mode": "enterprise"},
+                            security={"approval": "required"},
+                            harnesses={"a": {"type": "acp", "enabled": True, "cmd": ["x"],
+                                             "permission": {"allow_kinds": ["read", "edit"],
+                                                            "allow_roots": ["/srv/ro"],
+                                                            "write_roots": ["/srv/ro/x"]}}})
+        errs4b = [f for f in audit_config(cfg4b, "enterprise") if f["level"] == "error"]
+        assert any("sandbox.mode" in f["message"] for f in errs4b), errs4b
         # 5) 审计员可写 → 拒绝（企业）
         cfg5 = minimal_cfg(tmp, context_policy={"mode": "enterprise"},
                            security={"approval": "required"},
@@ -198,13 +209,13 @@ def case_sandbox_write_root_boundary():
         ro = os.path.join(base, "work")
         rw = os.path.join(base, "work-other")
         ok = {"type": "acp", "permission": {"allow_roots": [ro], "write_roots": [rw]},
-              "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+              "sandbox": {"mode": "workspace-write", "verified_at": "2026-12-10T00:00:00"}}
         v = deployment_check(ok)
         assert v["ok"] is False and "不在 allow_roots" in v["reason"], v
         # 穿越
         bad2 = {"type": "acp", "permission": {"allow_roots": [ro],
                                              "write_roots": [os.path.join(ro, "..", "work-other")]},
-                "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+                "sandbox": {"mode": "workspace-write", "verified_at": "2026-12-10T00:00:00"}}
         assert deployment_check(bad2)["ok"] is False
         # 链接越界（有权限时）
         link = os.path.join(ro, "link")
@@ -217,12 +228,12 @@ def case_sandbox_write_root_boundary():
         if made:
             bad3 = {"type": "acp", "permission": {"allow_roots": [ro],
                                                  "write_roots": [os.path.join(link, "x")]},
-                    "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+                    "sandbox": {"mode": "workspace-write", "verified_at": "2026-12-10T00:00:00"}}
             assert deployment_check(bad3)["ok"] is False, "符号链接越界必须拒绝"
         # 真正在内部：允许
         good = {"type": "acp",
                 "permission": {"allow_roots": [ro], "write_roots": [os.path.join(ro, "sub")]},
-                "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+                "sandbox": {"mode": "workspace-write", "verified_at": "2026-12-10T00:00:00"}}
         assert deployment_check(good)["ok"] is True, deployment_check(good)
         print("✅ R2-SEC-03 写根边界：同名前缀目录 / .. / 符号链接越界均拒绝，真正子目录放行")
     finally:
@@ -260,6 +271,26 @@ def case_ticket_pool_capacity():
     t2.issue("sse")            # 过期条目被清理，可以继续签发
     print("✅ R2-SEC-02 票据池：满则拒签（不删未过期记录），已用票据不可重放")
 
+
+def case_ticket_expiry_boundary():
+    """L1 反例：now == exp 时既接受票据又清理已用记录 → 可重放。统一为 now >= exp。"""
+    now = [1000.0]
+    t = TicketIssuer(ttl=10, max_used=10, clock=lambda: now[0])
+    tk = t.issue("sse")                     # exp = 1010
+    now[0] = 1009.0                         # 到期前
+    t.consume(tk["ticket"], "sse")
+    now[0] = 1010.0                         # 恰好到期
+    try:
+        t.consume(tk["ticket"], "sse")
+    except TicketError as e:
+        assert "过期" in str(e) or "已使用" in str(e), e
+    else:
+        raise AssertionError("now == exp 时不得接受票据（否则可重放）")
+    # 到期后清理并允许继续签发
+    now[0] = 1011.0
+    t.issue("sse")
+    print("✅ R2-SEC-02 到期边界：now == exp 即拒绝；到期后清理不影响新票据")
+
 def main():
     case_ticket()
     case_console_endpoints()
@@ -267,6 +298,7 @@ def main():
     case_config_structured()
     case_sandbox_write_root_boundary()
     case_ticket_pool_capacity()
+    case_ticket_expiry_boundary()
     print("\n✅ R2-SEC-01..04 企业安全边界用例全部通过")
 
 

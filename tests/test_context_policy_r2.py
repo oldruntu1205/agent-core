@@ -27,7 +27,7 @@ from core.context_policy import (REDACTED, ContextPolicy,              # noqa: E
                                  SensitivityBlocked, combine)
 from core.models import Result, Task                                  # noqa: E402
 from core.orchestrator import Orchestrator                            # noqa: E402
-from core.team import TeamRunner                                      # noqa: E402
+from core.team import TeamRunner, TeamTask                                      # noqa: E402
 
 PRIVATE_OUTPUT = "私有产出：客户名单 X9-ALPHA"
 TEST_LOG = "私有测试日志：连接串 postgres://x9beta"
@@ -336,6 +336,36 @@ async def case_model_declared_level_ignored():
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
+
+async def case_mixed_level_parts():
+    """L1 混合等级风险：私有段被脱敏、内部段保留时，等级必须是 internal 而不是 public。"""
+    tmp = tempfile.mkdtemp(prefix="ctx_mixed_")
+    try:
+        from core.team import _render_parts
+
+        def mk(tid, level, text):
+            t = TeamTask(tid, "text", f"任务 {tid}")
+            t.status = "done"
+            t.harness = TRUSTED
+            t.result = Result(tid, TRUSTED, True, text, 0.0, context_level=level)
+            return t
+
+        tasks = {"t1": mk("t1", "private", "私有正文 X9-MIXED"),
+                 "t2": mk("t2", "internal", "内部正文 keep-me")}
+        # 消费方只允许 public → 两段都应被替换，等级 public
+        pol_pub = policy_for(derived_max="public")
+        text_pub, lvl_pub = _render_parts(tasks, policy=pol_pub, consumer=RESTRICTED)
+        assert "keep-me" not in text_pub and "X9-MIXED" not in text_pub, text_pub
+        assert lvl_pub == "public", lvl_pub
+        # 消费方允许 internal → 内部段保留，等级必须 internal（不能按 public 算）
+        pol_int = policy_for(derived_max="internal")
+        text_int, lvl_int = _render_parts(tasks, policy=pol_int, consumer=RESTRICTED)
+        assert "keep-me" in text_int and "X9-MIXED" not in text_int, text_int
+        assert lvl_int == "internal", f"保留的 internal 段被算成 {lvl_int}（混合等级被低估）"
+        print("✅ L1 混合等级：私有段脱敏 + 内部段保留 → 等级 internal（不低估、不泄露）")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 async def main():
     await case_private_audit_to_restricted_commander()
     await case_private_test_log()
@@ -345,6 +375,7 @@ async def main():
     await case_unknown_level_denied()
     await case_planner_dep_level()
     await case_model_declared_level_ignored()
+    await case_mixed_level_parts()
     print("\n✅ R2-P0-01 派生数据跨域收口用例全部通过（泄露 0）")
 
 

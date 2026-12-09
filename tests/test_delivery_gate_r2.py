@@ -316,6 +316,25 @@ async def case_global_exec_requirement_not_required():
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+
+def case_verify_classification():
+    """L1 反例：退出码/报告签名不明确时不得判 PASSED。"""
+    from types import SimpleNamespace
+    from core import team as T
+    ok = SimpleNamespace(exit=0, timed_out=False)
+    missing = SimpleNamespace(exit=None, timed_out=False)
+    assert T.TeamRunner._classify_verify(ok, "all good, nothing to see", None, None) == T.V_NO_TESTS
+    assert T.TeamRunner._classify_verify(missing, "Ran 1 test", 1, 0) == T.V_ERROR
+    assert T.TeamRunner._classify_verify(ok, "Ran 1 test in 0.01s\n\nOK", 1, 0) == T.V_PASSED
+    assert T.TeamRunner._classify_verify(ok, "3 passed in 0.4s", None, None) == T.V_PASSED
+    assert T.TeamRunner._classify_verify(ok, "Tests: 5 passed, 5 total", None, None) == T.V_PASSED
+    assert T.TeamRunner._classify_verify(ok, "", 0, 0) == T.V_NO_TESTS
+    assert T.TeamRunner._classify_verify(SimpleNamespace(exit=0, timed_out=False),
+                                         "Ran 0 tests", 0, 0) == T.V_NO_TESTS
+    assert T.TeamRunner._classify_verify(SimpleNamespace(exit=1, timed_out=False),
+                                         "FAILED (failures=1)", 1, 1) == T.V_FAILED
+    print("✅ L1 反例：普通输出/退出码缺失 → 不通过；仅可信测试报告签名才算 PASSED")
+
 async def main():
     await case_failed_task_blocks()
     await case_skipped_task_blocks()
@@ -326,6 +345,7 @@ async def main():
     await case_rework_current_failure_blocks()
     await case_console_consistent()
     await case_global_exec_requirement_not_required()
+    case_verify_classification()
     shutil.rmtree(DELIV, ignore_errors=True)
     print("\n✅ R2-P1-04 交付闸门用例全部通过")
 

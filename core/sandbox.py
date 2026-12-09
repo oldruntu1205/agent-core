@@ -83,15 +83,25 @@ def deployment_check(harness_cfg: dict) -> dict:
         return {"ok": True, "mode": effective, "verified_at": verified_at, "reason": ""}
 
     if typ == "acp":
-        if mode and not is_safe(mode):
-            return {"ok": False, "mode": mode, "verified_at": verified_at,
-                    "reason": f"ACP 执行器声明的沙箱模式 {mode} 不受控"}
         perm = cfg.get("permission") or {}
         writes = list(perm.get("write_roots") or [])
         reads = list(perm.get("allow_roots") or [])
         if not reads:
             return {"ok": False, "mode": mode or "read-only", "verified_at": verified_at,
                     "reason": "ACP 执行器缺少 allow_roots"}
+        if writes:
+            # 可写 ACP 必须**显式声明**受控模式：客户端授权不等于 OS 沙箱，
+            # 缺 mode 时不能默认按 workspace-write 放行（L1 反例）
+            if not mode:
+                return {"ok": False, "mode": "unspecified", "verified_at": verified_at,
+                        "reason": "可写 ACP 执行器必须显式声明 sandbox.mode"
+                                  "（read-only / workspace-write）"}
+            if not is_safe(mode):
+                return {"ok": False, "mode": mode, "verified_at": verified_at,
+                        "reason": f"ACP 执行器声明的沙箱模式 {mode} 不受控"}
+        elif mode and not is_safe(mode):
+            return {"ok": False, "mode": mode, "verified_at": verified_at,
+                    "reason": f"ACP 执行器声明的沙箱模式 {mode} 不受控"}
         # 写根必须真的落在**某个读根之内**（规范化真实路径 + 目录边界）。
         # 不能用字符串前缀：`/srv/work` 与 `/srv/work-other` 前缀相同但互不包含
         # （L1 反例；路径模块已处理 realpath / normcase / 符号链接）。
