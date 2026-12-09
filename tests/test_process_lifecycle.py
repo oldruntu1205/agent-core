@@ -141,7 +141,7 @@ async def case_normal_exit_no_residue():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def case_killpg_uses_pid():
+async def case_killpg_uses_pid():
     """POSIX 回归：必须 killpg(pid)，不能用 getpgid(pid)（后者在首领已退出时抛异常，
     整组从此永不被杀 —— CI ubuntu job 就是这么红的）。Windows 上走 Job Object，跳过。"""
     if os.name == "nt":
@@ -160,7 +160,7 @@ def case_killpg_uses_pid():
 
     os.killpg, os.getpgid = fake_killpg, boom
     try:
-        asyncio.run(sup.kill_tree(4242, force=True))
+        await sup.kill_tree(4242, force=True)
     finally:
         os.killpg, os.getpgid = orig, orig_get
     assert calls and calls[0][0] == 4242, calls
@@ -172,7 +172,7 @@ async def main():
     await case_cancel_reaps_tree()
     await case_cli_adapter_timeout()
     await case_normal_exit_no_residue()
-    case_killpg_uses_pid()
+    await case_killpg_uses_pid()
     print("\n✅ 进程生命周期用例全部通过（超时/取消后残留进程 = 0）")
 
 
