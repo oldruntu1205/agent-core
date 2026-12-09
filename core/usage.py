@@ -80,6 +80,12 @@ def _new_store():
     return defaultdict(lambda: defaultdict(float))
 
 
+# ---------------- 预算模式（R2-P1-02） ----------------
+HARD = "hard"          # 可验证的实际费用上界（输入上限 + 强制输出上限 + 已知单价）
+SOFT = "soft"          # 只能预估/事后统计
+UNMETERED = "unmetered"  # 无可靠用量统计能力
+
+
 class BudgetExceeded(Exception):
     pass
 
@@ -100,6 +106,8 @@ class UsageTracker:
         # 在途预占（只影响准入判断，不进账本、不进报表）
         self._reserved = defaultdict(lambda: defaultdict(float))
         self._reservations: dict[str, dict] = {}
+        self._risk: dict[str, float] = {}          # 未结算风险额度（按 harness）
+        self._overrun: set[str] = set()            # 发生超额后熔断的执行器
         self._load()
 
     # ---------- 账本 ----------
@@ -160,26 +168,95 @@ class UsageTracker:
                 continue
             yield scope, day if period == "daily" else month, float(limit), metric, period
 
+    def _caps(self, harness: str) -> tuple[int | None, int | None]:
+        """(max_input_tokens, max_output_tokens)：价格段里声明的可执行上限。"""
+        p = self.pricing.get(harness) or {}
+        def _int(*keys):
+            for k in keys:
+                v = p.get(k)
+                try:
+                    if v is not None and int(v) > 0:
+                        return int(v)
+                except (TypeError, ValueError):
+                    continue
+            return None
+        return _int("max_input_tokens", "max_prompt_tokens"), \
+            _int("max_output_tokens", "max_completion_tokens")
+
+    def _computed_bound(self, harness: str) -> float:
+        """由"输入上限 + 强制输出上限 + 单价"算出的单次费用上界。
+
+        这是 HARD 的唯一依据：三个条件缺一不可（R2-P1-02 C2）。
+        峰值倍率按最大倍率计入，避免高峰时段突破预占。
+        """
+        p = self.pricing.get(harness) or {}
+        if p.get("billing") == "subscription" or not p:
+            return 0.0
+        max_in, max_out = self._caps(harness)
+        if not (max_in and max_out):
+            return 0.0
+        mult = 1.0
+        peak = p.get("peak") or {}
+        try:
+            mult = max(1.0, float(peak.get("multiplier") or 1.0))
+        except (TypeError, ValueError):
+            mult = 1.0
+        cost = (max_in * float(p.get("input", 0)) + max_out * float(p.get("output", 0))) \
+            / 1_000_000 * mult
+        return round(cost, 6)
+
     def _upper_bound(self, harness: str) -> float:
-        """单次调用可靠费用上界（元）；拿不到返回 0.0（= 软预算）。"""
+        """预占金额：取"计算上界"与"人工配置上界"中较大者（只抬高，不降低）。"""
         hb = (self.budget.get("per_harness") or {}).get(harness) or {}
+        explicit = 0.0
         for v in (hb.get("max_cost_per_call"), self.budget.get("max_cost_per_call"),
                   self.budget.get("default_reserve")):
             try:
                 f = float(v) if v is not None else 0.0
             except (TypeError, ValueError):
                 continue
-            if f > 0:
-                return f
-        return 0.0
+            explicit = max(explicit, f)
+        return max(explicit, self._computed_bound(harness))
 
     def budget_mode(self, harness: str) -> str:
-        """hard = 有单次费用上界，预占可保证不超；soft = 只能事后统计。"""
-        return "hard" if self._upper_bound(harness) > 0 else "soft"
+        """HARD / SOFT / UNMETERED（R2-P1-02 C2）。
+
+        HARD：有可执行的输入上限 + 输出上限 + 已知单价（订阅制/无价格 → 不可能 HARD）。
+        UNMETERED：完全没有价格/用量信息（订阅制 CLI 属于这一类）。
+        """
+        p = self.pricing.get(harness) or {}
+        if not p or p.get("billing") == "subscription":
+            return UNMETERED
+        max_in, max_out = self._caps(harness)
+        if max_in and max_out and self._computed_bound(harness) > 0:
+            return HARD
+        return SOFT
+
+    def reserved_risk(self) -> dict:
+        """未结算风险额度（已发出请求但拿不到可靠结算数据的调用）。"""
+        return {h: round(v, 6) for h, v in self._risk.items() if v}
+
+    def overrun_harnesses(self) -> list:
+        return sorted(self._overrun)
+
+    def clear_overrun(self, harness: str | None = None) -> None:
+        if harness is None:
+            self._overrun.clear()
+        else:
+            self._overrun.discard(harness)
+
+    def clear_risk(self, harness: str | None = None) -> None:
+        if harness is None:
+            self._risk.clear()
+        else:
+            self._risk.pop(harness, None)
 
     def _usage_with_reserved(self, scope: str, period: str, metric: str) -> float:
-        return (self.totals[(scope, period)][metric]
+        used = (self.totals[(scope, period)][metric]
                 + self._reserved[(scope, period)][metric])
+        if metric == "cost":                    # 未结算风险额度按最保守口径计入
+            used += sum(self._risk.values()) if scope == "*" else self._risk.get(scope, 0.0)
+        return used
 
     def check(self, harness: str):
         """调用前检查（不预占，兼容旧调用方；并发安全请用 reserve()）。"""
@@ -213,7 +290,13 @@ class UsageTracker:
         est = self._upper_bound(harness) if est_cost is None else max(float(est_cost), 0.0)
         now = self.now()
         token = uuid.uuid4().hex
+        mode = self.budget_mode(harness)
         async with self._lock:
+            # 上次实际费用已超出预占 → 熔断：不允许继续启动新的超额调用（C3）
+            if harness in self._overrun or "*" in self._overrun:
+                raise BudgetExceeded(
+                    f"budget_overrun: {harness} 发生过实际费用超出预占，已熔断；"
+                    f"核对账目后调用 clear_overrun() 解除")
             if self.budget.get("on_exceed", "block") == "block":
                 for scope, period, limit, metric, pname in self._period_limits(harness, now):
                     add = est if metric == "cost" else 1.0
@@ -229,7 +312,7 @@ class UsageTracker:
             self._reservations[token] = {"harness": harness, "cost": est, "calls": 1,
                                          "at": now.isoformat(timespec="seconds"),
                                          "purpose": purpose,
-                                         "mode": self.budget_mode(harness)}
+                                         "mode": mode}
         return token
 
     def _drop_reservation(self, token: str) -> dict | None:
@@ -243,20 +326,63 @@ class UsageTracker:
                 self._reserved[(scope, period)]["calls"] -= r["calls"]
         return r
 
-    async def release(self, token: str | None) -> None:
-        """失败/取消时释放预占（不写账本：没有发生费用）。"""
+    async def release(self, token: str | None, reason: str = "") -> None:
+        """**确定没有发出请求**时释放预占（不写账本）。
+
+        注意：调用已经发出但没拿到结算数据时不要用这个 —— 用 `settle_unknown()`，
+        否则等于宣称"没有产生费用"（R2-P1-02 C4）。
+        """
         if not token:
             return
         async with self._lock:
             self._drop_reservation(token)
 
+    async def settle_unknown(self, token: str | None, *, task, reason: str,
+                             started: datetime | None = None) -> dict:
+        """已发出但不能可靠结算：保留**风险额度**并记账为 SETTLEMENT_UNKNOWN。
+
+        不得走 release()：那会把"可能已产生费用"记成 0。风险额度计入后续准入
+        （最保守），只能通过 `clear_risk()` 或重启清除。
+        """
+        now = started or self.now()
+        reserved = 0.0
+        async with self._lock:
+            r = self._drop_reservation(token) if token else None
+            if r:
+                reserved = float(r["cost"])
+                self._risk[r["harness"]] = round(self._risk.get(r["harness"], 0.0) + reserved, 6)
+            rec = {"ts": now.isoformat(timespec="seconds"),
+                   "day": now.strftime("%Y-%m-%d"), "month": now.strftime("%Y-%m"),
+                   "task_id": task.id, "purpose": task.purpose, "project": task.project,
+                   "harness": (r or {}).get("harness") or task.harness or "-",
+                   "model": self.pricing.get((r or {}).get("harness") or task.harness or "", {}).get("model"),
+                   "input": 0, "cached": 0, "output": 0, "estimated": False, "cost": 0.0,
+                   "currency": self.currency, "peak": False, "ok": False,
+                   "seconds": 0.0, "budget_mode": self.budget_mode((r or {}).get("harness") or task.harness or ""),
+                   "executor": (r or {}).get("harness") or task.harness,
+                   "truncated": False, "status": "SETTLEMENT_UNKNOWN",
+                   "risk_cost": reserved, "reason": str(reason)[:300]}
+            self._append(rec)
+        return rec
+
     async def settle(self, token: str | None, *, task, result, started: datetime,
                      prompt_text: str) -> dict:
-        """结算：释放预占 → 按**实际**用量记账（同一把锁内写盘 + 索引）。"""
+        """结算：释放预占 → 按**实际**用量记账（同一把锁内写盘 + 索引）。
+
+        实际费用高于预占 → 记录 BUDGET_OVERRUN 并熔断该执行器（不再启动新调用）。
+        已发生的费用不得通过删账本/截断记录处理。
+        """
         rec = self._make_record(task, result, started, prompt_text)
         async with self._lock:
-            if token:
-                self._drop_reservation(token)
+            r = self._drop_reservation(token) if token else None
+            reserved = float((r or {}).get("cost") or 0.0)
+            rec["reserved_cost"] = reserved
+            rec["status"] = "SETTLED"
+            if reserved and rec["cost"] > reserved + 1e-9:
+                rec["overrun"] = True
+                self._overrun.add(rec["harness"])
+                log.warning("BUDGET_OVERRUN %s：实际 %.6f > 预占 %.6f（已熔断该执行器）",
+                            rec["harness"], rec["cost"], reserved)
             self._append(rec)
         return rec
 
@@ -265,6 +391,15 @@ class UsageTracker:
         return {"count": len(self._reservations),
                 "cost": round(sum(r["cost"] for r in self._reservations.values()), 6),
                 "reservations": sorted(self._reservations.values(), key=lambda r: r["at"])}
+
+    def pending_settlement(self) -> dict:
+        """未结算的调用（SETTLEMENT_UNKNOWN）与风险额度。"""
+        rows = [r for r in self.records if r.get("status") == "SETTLEMENT_UNKNOWN"]
+        return {"count": len(rows), "risk_cost": round(sum(self._risk.values()), 6),
+                "by_harness": self.reserved_risk(),
+                "rows": [{"task_id": r.get("task_id"), "harness": r.get("harness"),
+                          "risk_cost": r.get("risk_cost"), "reason": r.get("reason")}
+                         for r in rows[-20:]]}
 
     # ---------- 对账（P2 补充要求） ----------
     def reconcile(self) -> dict:

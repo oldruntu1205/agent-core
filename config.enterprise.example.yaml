@@ -25,6 +25,8 @@ context_policy:
 
 security:
   approval: required                   # 不可逆操作（删除/发布/改权限）必须人工批准
+  approval_store: data/approvals.jsonl # 审批账本（append-only，可重放）
+  # approval_token: <一次性 token>     # 执行淘汰等高风险操作时按需填入（一次性）
   console_remote: proxy_only           # 远程访问只经鉴权反代，不直接暴露服务端口
 
 harnesses:
@@ -34,6 +36,9 @@ harnesses:
     # 关键：-s workspace-write = 执行器只能改工作区；没有 danger-full-access
     cmd: [codex, exec, -s, workspace-write, -]
     prompt_via: stdin
+    sandbox:                           # R2-SEC-03：部署时做完隔离验收后写入时间戳
+      mode: workspace-write
+      verified_at: "2026-12-10T00:00:00"   # 没这个字段，企业模式拒绝启用该执行器
     workdir: ~/projects
     timeout: 900
     max_concurrency: 1
@@ -97,6 +102,7 @@ team:
 console:
   host: 127.0.0.1                      # 只监听回环；对外由带鉴权的反代转发
   port: 8787
+  sse_ticket_ttl: 30                   # SSE 一次性票据有效期（长期 token 不进 URL）
   token: ${CONSOLE_TOKEN}              # 远程访问必须设置（≥16 位），走 Authorization 头
   max_plans: 200
   max_teams: 200

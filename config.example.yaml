@@ -294,6 +294,12 @@ console:
   host: 127.0.0.1              # 只在本机访问；手机访问改成 0.0.0.0（此时必须设置 token）
   port: 8787
   token: ${CONSOLE_TOKEN}      # 生成: python -c "import secrets; print(secrets.token_urlsafe(24))"
+  sse_ticket_ttl: 30           # SSE 一次性票据有效期；长期 token 不进 URL（R2-SEC-02）
+
+security:                      # 人工审批（R2-SEC-01）：企业模式必须 required
+  approval: optional           # required = 高风险操作（删除/发布/改权限）必须人工批准
+  approval_store: data/approvals.jsonl
+  # approval_token: <一次性 token>   # 执行淘汰等动作时按需填入（一次性、绑定 target）
   max_plans: 200               # 内存里保留的计划记录上限（超出按时间淘汰；在跑/未落盘的不淘汰）
   max_teams: 200               # 同上，团队运行记录
 

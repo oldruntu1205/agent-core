@@ -639,6 +639,15 @@ def govern(cfg, apply: bool = False, now: float | None = None) -> dict:
         # ---- 2) 超限淘汰：只删压缩包，按最老优先，且必须显式开 evict ----
         cap = int(p["max_mb"] * MB)
         if cap > 0:
+            sec = (cfg.get("security") or {}) if isinstance(cfg, dict) else {}
+            approval_required = str(sec.get("approval") or "").lower() == "required"
+            store = None
+            if approval_required:
+                try:                                    # R2-SEC-01：删除必须人工审批
+                    from core.approval import ApprovalStore
+                    store = ApprovalStore(cfg)
+                except Exception as e:                  # 审批链不可用 → 不允许删除
+                    res["warnings"].append(f"审批链不可用（{type(e).__name__}），禁止淘汰")
             while dir_bytes(root) > cap:
                 packs = list_packs(root)
                 if not packs:
@@ -652,6 +661,20 @@ def govern(cfg, apply: bool = False, now: float | None = None) -> dict:
                         f"但 archive.evict=false，未删除任何包")
                     break
                 victim = min(packs, key=lambda x: x["mtime"])
+                if store is not None:
+                    # 一次审批只授权一次删除；token 由 security.approval_token 提供
+                    from core.approval import ApprovalDenied, ApprovalRequired
+                    try:
+                        store.require(sec.get("approval_token"),
+                                      action_type="delete_data",
+                                      target=f"archive/{victim['rel']}",
+                                      scope="archive-evict")
+                    except (ApprovalRequired, ApprovalDenied) as e:
+                        res["warnings"].append(
+                            f"淘汰 {victim['rel']} 需要人工审批（{e}）；"
+                            f"先 POST /api/approvals/request 获批后把 token 配到 "
+                            f"security.approval_token 再跑")
+                        break
                 if p["evict_requires_commit"] and not _committed_identical(
                         base, f"archive/{victim['rel']}", victim["path"]):
                     res["warnings"].append(

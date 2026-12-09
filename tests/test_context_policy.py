@@ -196,7 +196,7 @@ async def case_derived_payloads():
         s = SubTask("t2", "汇总", deps=["t1"])
         plan = Plan("目标", {"t1": dep, "t2": s})
         for consumer, should_leak in ((RESTRICTED, False), (TRUSTED, True)):
-            text = planner._with_deps(s, plan, consumer)
+            text, _lvl = planner._with_deps(s, plan, consumer)
             if should_leak:
                 assert FACT_SECRET in text, "受信消费者应拿到依赖结果原文"
             else:

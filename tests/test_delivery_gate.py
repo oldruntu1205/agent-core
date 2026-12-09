@@ -111,7 +111,7 @@ async def case_test_failure_overrides_auditor_pass():
         assert a.get("deterministic_blockers"), a
         assert run.quality_state == "reject", run.quality_state
         assert run.state == "review_required", run.state
-        assert any("外部复核失败" in b for b in run.delivery_blockers), run.delivery_blockers
+        assert any("外部复核失败" in b for b in run.all_blockers()), run.all_blockers()
         print(f"✅ Worker 成功 + 测试失败 + 审计 PASS → 系统拒绝"
               f"（exit={v['exit']} tests={v['tests_run']}/{v['tests_failed']}）")
     finally:
@@ -127,7 +127,7 @@ async def case_no_evidence_not_verified():
         assert not t.verify, "不该有复核记录"
         assert (run.audit or {}).get("verdict") == "reject", run.audit
         assert run.state == "review_required", run.state
-        assert any("没有产生任何测试证据" in b for b in run.delivery_blockers), run.delivery_blockers
+        assert any("没有任何复核证据" in b for b in run.all_blockers()), run.all_blockers()
         print("✅ 需要实证但无测试证据 → 不标记已验证（review_required）")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -144,7 +144,7 @@ async def case_audit_reject_review_required():
         md = open(os.path.join(run.deliverable_path, "deliverable.md"), encoding="utf-8").read()
         assert "未达标项" in md and "不计为通过验收" in md, md[:400]
         assert "质量验收未通过" in md, "交付报告必须写明未通过原因"
-        for b in run.delivery_blockers:
+        for b in run.all_blockers():
             assert b in md, f"阻断原因没写进交付报告: {b}"
         # 控制台视图也要暴露三个状态
         api = ConsoleAPI(orch, cfg=TEAM)
@@ -171,7 +171,7 @@ async def case_artifact_failure():
         run = await runner.run("写代码", run_id="gate-art")
         assert run.artifact_state == "failed", run.artifact_state
         assert run.state == "review_required", run.state
-        assert any("产物持久化失败" in b for b in run.delivery_blockers), run.delivery_blockers
+        assert any("产物持久化失败" in b for b in run.all_blockers()), run.all_blockers()
         print("✅ 产物落盘失败 → artifact_state=failed + review_required（不呈现为成功交付）")
     finally:
         shutil.rmtree(work, ignore_errors=True)

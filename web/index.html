@@ -211,12 +211,21 @@ async function api(path,{method="GET",body}={}){
 
 /* ---------- 外壳 ---------- */
 let ES=null;
-function connectEvents(){
+async function connectEvents(){
   if(S.demo||typeof EventSource==="undefined")return;
   if(location.search.indexOf("nosse")>=0)return;   // ?nosse=1：截图/排障时关闭长连接
+  // R2-SEC-02：长期 token 不进 URL。先用 Authorization 头换一次性票据，
+  // 票据默认 30s 有效且只能用一次；断线重连时重新领取。
+  let ticket="";
   try{
-    const q=S.token?"?token="+encodeURIComponent(S.token):"";
-    ES=new EventSource("/api/events"+q);
+    const r=await fetch("/api/events/ticket",{method:"POST",
+      headers:{"Authorization":"Bearer "+S.token}});
+    if(!r.ok)return;
+    ticket=(await r.json()).ticket||"";
+  }catch(e){return}
+  if(!ticket)return;
+  try{
+    ES=new EventSource("/api/events?ticket="+encodeURIComponent(ticket));
   }catch(e){return}
   ES.onopen=()=>{S.es=true;if(S.timer){clearInterval(S.timer);S.timer=setInterval(tick,15000)}};
   ES.onmessage=(ev)=>{
@@ -239,7 +248,11 @@ function connectEvents(){
       }
     }
   };
-  ES.onerror=()=>{S.es=false;if(S.timer){clearInterval(S.timer);S.timer=setInterval(tick,3000)}};
+  // 票据是一次性的：断线后浏览器自带的"用同一个 URL 重连"必然 401，
+  // 这里主动关闭并重新领票（3s 后），避免静默变成轮询。
+  ES.onerror=()=>{S.es=false;try{ES.close()}catch(e){};ES=null;
+    setTimeout(()=>{try{connectEvents()}catch(e){}},3000);
+    if(S.timer){clearInterval(S.timer);S.timer=setInterval(tick,3000)}};
 }
 function renderNav(){
   $("#nav").innerHTML=TABS.map(([k,ic,l])=>`<button data-tab="${k}" class="${k===S.tab?"on":""}"><span class="ic">${ic}</span><span>${l}${k==="memory"?'<span id="badge"></span>':""}</span></button>`).join("");

@@ -95,7 +95,7 @@ def case_deliverable_path_resolution():
                               "created": "2026-01-01T00:00:00", "run": None,
                               "persisted": {"id": "run-x", "deliverable_path": "/old/machine/run-x"}}
         got = api.get_team_deliverable("run-x")
-        assert got["state"] == "live" and "deliverable.md" in got["texts"], got
+        assert got["state"] in ("active", "live") and "deliverable.md" in got["texts"], got
         assert "files" in got and "deliverable.md" in got["files"], got
         # 未知 id 仍必须是 404（新增的 200 元数据响应只针对"已知任务"）
         try:

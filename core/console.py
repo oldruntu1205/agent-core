@@ -5,8 +5,10 @@
 import asyncio, hmac, json, logging, os, re, socket, time
 from datetime import datetime
 from pathlib import Path
+from core.approval import ApprovalDenied, ApprovalRequired, ApprovalStore
 from core.models import Task
 from core.planner import Planner
+from core.sse_ticket import TicketError, TicketIssuer
 
 log = logging.getLogger("console")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -46,6 +48,11 @@ class ConsoleAPI:
         self._started = time.time()
         self._pending_cache = (0.0, 0)
         self._mem_lock = asyncio.Lock()
+        # R2-SEC-02：SSE 只认一次性票据；长期 token 不进 URL
+        self.tickets = TicketIssuer(
+            int(((self.cfg.get("console") or {}).get("sse_ticket_ttl")) or 30))
+        # R2-SEC-01：人工审批链（状态机 + 绑定 + 一次性）
+        self.approvals = ApprovalStore(self.cfg)
 
     def _spawn(self, coro):
         t = asyncio.create_task(coro)
@@ -303,15 +310,19 @@ class ConsoleAPI:
                   "quality_state": run.quality_state,
                   "artifact_state": run.artifact_state,
                   "delivery_state": run.delivery_state(),
-                  "delivery_blockers": list(run.delivery_blockers or []),
+                  "delivery_blockers": run.all_blockers() if hasattr(run, "all_blockers") else list(run.delivery_blockers or []),
                   "cost_by_harness": run.cost_by_harness(),
                   "cost_by_role": run.cost_by_role(),
                   "acceptance": run.acceptance, "audit": audit,
                   "tasks": [{"id": t.id, "role": t.role, "harness": t.harness, "status": t.status,
                              "rounds": t.rounds, "needs_exec": t.needs_exec, "can_exec": t.can_exec,
                              "needs_write": t.needs_write, "can_write": t.can_write,
+                             "verify_state": (t.verify_state() if hasattr(t, "verify_state")
+                                              else None),
                              "verify": [{"cmd": v.get("cmd"), "exit": v.get("exit"),
-                                         "ok": v.get("ok"), "tests_run": v.get("tests_run"),
+                                         "ok": v.get("ok"), "state": v.get("state"),
+                                         "round": v.get("round"),
+                                         "tests_run": v.get("tests_run"),
                                          "tests_failed": v.get("tests_failed"),
                                          "tree_reaped": v.get("tree_reaped")}
                                         for v in (t.verify or [])],
@@ -400,7 +411,8 @@ class ConsoleAPI:
             tdir = os.path.join(path, "tasks")
             if os.path.isdir(tdir):
                 files += [f"tasks/{n}" for n in sorted(os.listdir(tdir))]
-            return {"id": tid, "state": "live", "path": path, "files": files, "texts": texts}
+            state = self._path_state(tid, path)
+            return {"id": tid, "state": state, "path": path, "files": files, "texts": texts}
 
         info = self._archive_info(tid)
         if info:
@@ -408,12 +420,30 @@ class ConsoleAPI:
                     "archive": info, "hint": info["hint"]}
         raise APIError(404, "该任务还没有交付物目录")
 
+    def _path_state(self, tid: str, path: str) -> str:
+        """区分 active / archived（未压缩归档）/ restored（解回后）三种"能读到"的状态。"""
+        try:
+            from core.archive import archive_root, load_manifest
+            root = os.path.normcase(os.path.abspath(archive_root(self.cfg)))
+            p = os.path.normcase(os.path.abspath(path))
+            if p.startswith(root + os.sep) or p == root:
+                ent = (load_manifest(archive_root(self.cfg)).get(tid) or {})
+                return "restored" if ent.get("status") == "restored" else "archived"
+        except Exception:
+            pass
+        return "active"
+
     def _resolve_deliverable_path(self, raw: str, tid: str) -> str:
-        """把记录里的路径解析成**当前**可用的目录；任何越出 deliverables 根的路径都忽略。"""
+        """把记录里的路径解析成**当前**可用的目录；任何越出 deliverables 根的路径都忽略。
+
+        R2-P2-06：优先用 Manifest / Run ID 解析（`<base>/<id>`、`archive/*/<id>`），
+        最后才回退到记录里的绝对路径 —— 后者可能来自另一台机器，早已失效。
+        """
         from core import paths as pathsec
         base = str(self._team_store_dir().resolve())
-        candidates = [raw] if raw else []
-        candidates += [os.path.join(base, tid), os.path.join(base, "archive", "*", tid)]
+        candidates = [os.path.join(base, tid),
+                      os.path.join(base, "archive", "*", tid),
+                      raw]
         for cand in candidates:
             if not cand:
                 continue
@@ -433,14 +463,30 @@ class ConsoleAPI:
         return ""
 
     def _archive_info(self, tid: str) -> dict | None:
-        """压缩/淘汰状态：给前端一个可解释的结果，而不是裸 404。"""
+        """压缩/淘汰/损坏状态：给前端一个可解释的结果，而不是裸 404。
+
+        R2-P2-06：`corrupted` 必须显式报告完整性错误并**禁止**自动解压 ——
+        读交付物绝不触发写入或解压（解压只由 `archivectl --restore` 显式执行）。
+        """
         try:
-            from core.archive import find_pack, load_manifest, archive_root
+            from core.archive import _sha256, archive_root, find_pack, load_manifest
             pk = find_pack(self.cfg, tid)
             ent = (load_manifest(archive_root(self.cfg)).get(tid) or {})
         except Exception:
             return None
         if pk:
+            want = ent.get("sha256")
+            if want:
+                try:
+                    got = _sha256(pk["path"])
+                except OSError:
+                    return {"state": "corrupted", "rel": pk["rel"],
+                            "hint": "归档包不可读，完整性无法确认；禁止自动解压，请人工核对"}
+                if got != want:
+                    return {"state": "corrupted", "rel": pk["rel"], "expected": want,
+                            "actual": got,
+                            "hint": ("归档包 sha256 与账本不一致（可能损坏或被替换）；"
+                                     "已禁止自动解压，请人工核对后处理")}
             return {"state": "packed", "rel": pk["rel"], "bytes": pk.get("bytes"),
                     "hint": (f"该交付物已归档压缩为 {pk['rel']}，"
                              f"运行 python tools/archivectl.py --restore {tid} 解出即可查看")}
@@ -644,6 +690,44 @@ class ConsoleAPI:
         finally:
             self._sse.discard(q)
 
+    # ---------------- SSE 票据（R2-SEC-02） ----------------
+    def issue_ticket(self, scope: str = "sse") -> dict:
+        return self.tickets.issue(scope)
+
+    # ---------------- 人工审批（R2-SEC-01） ----------------
+    def approval_request(self, body: dict) -> dict:
+        action = str((body or {}).get("action_type") or "").strip()
+        target = str((body or {}).get("target") or "").strip()
+        if not action or not target:
+            raise APIError(400, "action_type / target 必填")
+        rec = self.approvals.request(
+            action_type=action, target=target,
+            harness=str((body or {}).get("harness") or ""),
+            scope=str((body or {}).get("scope") or ""),
+            task_id=str((body or {}).get("task_id") or ""),
+            ttl=int((body or {}).get("ttl") or 600),
+            detail={"note": str((body or {}).get("note") or "")[:300]})
+        return {"token": rec["token"], "state": rec["state"],
+                "expires_at": rec["expires_at"], "action_type": action, "target": target}
+
+    def approval_approve(self, token: str, body: dict | None = None) -> dict:
+        approver = str((body or {}).get("approver") or "human")
+        try:
+            rec = self.approvals.approve(token, approver)
+        except ApprovalDenied as e:
+            raise APIError(409, str(e))
+        return {"token": rec["token"], "state": rec["state"], "approver": rec["approver"]}
+
+    def approval_reject(self, token: str, body: dict | None = None) -> dict:
+        try:
+            rec = self.approvals.reject(token, str((body or {}).get("approver") or "human"),
+                                        str((body or {}).get("reason") or ""))
+        except ApprovalDenied as e:
+            raise APIError(409, str(e))
+        return {"token": rec["token"], "state": rec["state"]}
+
+    def approval_list(self, state: str | None = None) -> list[dict]:
+        return self.approvals.list(state)
     def usage(self, period: str | None = None) -> dict:
         u = self.o.usage
         now = u.now()
@@ -673,6 +757,9 @@ def create_app(cfg: dict):
     from core.orchestrator import Orchestrator
 
     token = (cfg.get("console") or {}).get("token") or ""
+    # R2-SEC-04：企业模式下配置自检失败**拒绝启动**（不允许环境变量绕过）
+    from core.config_guard import enforce_startup
+    enforce_startup(cfg, logger=log)
     o = Orchestrator(cfg)
     api = ConsoleAPI(o, cfg=cfg)
 
@@ -690,12 +777,16 @@ def create_app(cfg: dict):
     async def auth(request: Request, call_next):
         if request.url.path.startswith("/api/"):
             if request.url.path == "/api/events":
-                # EventSource 不能自定义请求头 → 这个只读流允许用 ?token=
-                got = request.query_params.get("token", "")
-                ok = check_token(f"Bearer {got}", token) if got else check_token(
-                    request.headers.get("authorization", ""), token)
-                if not ok:
-                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                # R2-SEC-02：SSE 只认一次性 ticket；**不再接受长期 token 出现在 URL**
+                if request.query_params.get("token"):
+                    return JSONResponse(
+                        {"error": "token_in_url_forbidden",
+                         "hint": "POST /api/events/ticket 取一次性票据后用 ?ticket="},
+                        status_code=401)
+                try:
+                    api.tickets.consume(request.query_params.get("ticket", ""), "sse")
+                except TicketError:
+                    return JSONResponse({"error": "invalid_ticket"}, status_code=401)
             elif not check_token(request.headers.get("authorization", ""), token):
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
         return await call_next(request)
@@ -765,6 +856,27 @@ def create_app(cfg: dict):
         # 手动备份与自动备份共用 console.run_backup（同一把锁 + 同一份状态）
         code = await api.run_backup()
         return {"ok": code == 0, "exit": code}
+
+    @app.post("/api/events/ticket")
+    async def r_events_ticket():
+        # 用 Authorization 头换一次性票据；票据只进 URL（短期、单次、作用域受限）
+        return api.issue_ticket("sse")
+
+    @app.post("/api/approvals/request")
+    async def r_approval_request(body: dict = Body(...)):
+        return api.approval_request(body)
+
+    @app.get("/api/approvals")
+    async def r_approvals(state: str | None = None):
+        return {"items": api.approval_list(state)}
+
+    @app.post("/api/approvals/{token}/approve")
+    async def r_approval_approve(token: str, body: dict | None = Body(default=None)):
+        return api.approval_approve(token, body)
+
+    @app.post("/api/approvals/{token}/reject")
+    async def r_approval_reject(token: str, body: dict | None = Body(default=None)):
+        return api.approval_reject(token, body)
 
     @app.get("/api/events")
     async def r_events():

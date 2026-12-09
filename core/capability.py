@@ -44,11 +44,20 @@ class CapabilityError(Exception):
 
 
 def adapter_caps(adapter) -> set:
-    """推导一个执行器的能力集合。未知类型 → 空集（fail-closed）。"""
+    """推导一个执行器的能力集合。未知类型 → 空集（fail-closed）。
+
+    CLI 的读写能力与**沙箱模式**一致（R2-P1-01 B3）：`-s read-only` 的执行器不得被
+    声明为"能写"；沙箱模式无法识别时按最保守的可用能力处理（能读、能执行），
+    但企业模式会因"模式未知"拒绝启用（见 core/sandbox.py）。
+    """
     cfg = getattr(adapter, "cfg", None) or {}
     typ = cfg.get("type")
     if typ == "cli":
-        # CLI 既能写文件也能跑命令（历史上 codex/workbuddy 都靠这一条判定）
+        from core.sandbox import parse_cmd
+        mode = str((cfg.get("sandbox") or {}).get("mode") or "").lower() or \
+            parse_cmd(cfg.get("cmd"))["mode"]
+        if mode == "read-only":
+            return {"read"}
         return {"read", "write", "exec"}
     if typ == "acp":
         kinds = set((cfg.get("permission") or {}).get("allow_kinds") or [])
@@ -57,8 +66,10 @@ def adapter_caps(adapter) -> set:
             caps.add("read")
         if "search" in kinds:
             caps.add("search")
-        if kinds & {"edit", "write", "delete", "move", "append", "patch"}:
-            caps.add("write")
+        # 写入能力 = 允许写类 kind **且** 有非空 write_roots（B3：空白名单不算能写）
+        if kinds & {"edit", "write", "delete", "move", "append", "patch", "create"}:
+            if (cfg.get("permission") or {}).get("write_roots"):
+                caps.add("write")
         if "execute" in kinds:
             caps.add("exec")
         return caps
@@ -112,6 +123,42 @@ class CapabilityPolicy:
         return [n for n in self.adapters
                 if not self.can_write(n) and not self.can_execute(n)]
 
+    # ---------------- 任务级约束（R2-P1-01 B2） ----------------
+    def check(self, name: str, constraints, trust: str | None = None) -> None:
+        """校验某执行器是否满足任务约束；不满足抛 CAPABILITY_UNAVAILABLE。
+
+        路由、重试、回退、团队分派都必须先过这一关（同一个判定，不允许各写一套）。
+        """
+        if name not in self.adapters:
+            raise CapabilityError(f"执行器 {name} 不存在或未启用",
+                                  detail={"harness": name, "reason": "missing"})
+        if constraints is None:
+            return
+        caps = set(self._caps.get(name, set()))
+        conflict = constraints.conflicts()
+        if conflict:
+            raise CapabilityError(f"约束自相矛盾：能力同时被要求与禁止 {sorted(conflict)}",
+                                  detail={"harness": name, "conflict": sorted(conflict)})
+        allowed = constraints.allowed_harnesses
+        if allowed is not None and name not in set(allowed):
+            raise CapabilityError(f"执行器 {name} 不在任务允许列表 {sorted(allowed)}",
+                                  detail={"harness": name, "reason": "harness_not_allowed"})
+        domains = constraints.allowed_trust_domains
+        if domains is not None and trust not in set(domains):
+            raise CapabilityError(
+                f"执行器 {name} 的信任域 {trust} 不在允许列表 {sorted(domains)}",
+                detail={"harness": name, "reason": "trust_domain_not_allowed", "trust": trust})
+        missing = set(constraints.required_capabilities) - caps
+        if missing:
+            raise CapabilityError(f"执行器 {name} 缺少能力 {sorted(missing)}",
+                                  detail={"harness": name, "missing": sorted(missing),
+                                          "caps": sorted(caps)})
+        forbidden = set(constraints.forbidden_capabilities) & caps
+        if forbidden:
+            raise CapabilityError(f"执行器 {name} 具备被禁止的能力 {sorted(forbidden)}",
+                                  detail={"harness": name, "forbidden": sorted(forbidden),
+                                          "caps": sorted(caps)})
+
     # ---------------- 选择 ----------------
     def select(self, role: str, needs_exec: bool = False, needs_write: bool = False,
                extra_need: dict | None = None) -> tuple[str, str]:
@@ -128,6 +175,15 @@ class CapabilityPolicy:
         `CapabilityError(CAPABILITY_UNAVAILABLE)`。
         """
         need: dict = {k: v for k, v in self.requirement(role).items() if v is False}
+        # 角色负向约束不可被任务字段覆盖（R2-P1-01 B3）：请求"写"但角色禁止写 = 冲突，拒绝
+        if needs_exec and need.get("exec") is False:
+            raise CapabilityError(
+                f"角色 {role} 明确禁止执行能力，但任务要求执行（不得用任务字段覆盖角色约束）",
+                detail={"role": role, "conflict": "exec"})
+        if needs_write and need.get("write") is False:
+            raise CapabilityError(
+                f"角色 {role} 明确禁止写能力，但任务要求写文件（不得用任务字段覆盖角色约束）",
+                detail={"role": role, "conflict": "write"})
         if needs_exec:
             need["exec"] = True
         if needs_write:

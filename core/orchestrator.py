@@ -3,9 +3,10 @@ from collections import defaultdict
 from datetime import datetime
 from core.adapters import build, Metered
 from core.usage import UsageTracker
+from core.capability import CapabilityError, CapabilityPolicy
 from core.router import Router
 from core.vault import Vault
-from core.context_policy import ContextPolicy
+from core.context_policy import ContextPolicy, SensitivityBlocked, combine
 from core.supervisor import ProcessSupervisor
 from core.models import Task, Result
 
@@ -66,7 +67,10 @@ class Orchestrator:
         for a in self.adapters.values():           # 让 CLI/ACP 适配器用同一个监督者
             if hasattr(a.inner, "supervisor"):
                 a.inner.supervisor = self.supervisor
-        self.router = Router(self.adapters, cfg["router"], call=self._call)
+        # 能力判定与敏感度判定各一份，贯穿路由/重试/回退（R2-P1-01 / R2-P0-01）
+        self.caps = CapabilityPolicy(self.adapters)
+        self.router = Router(self.adapters, cfg["router"], call=self._call,
+                             caps=self.caps, policy=self.policy)
         self.vault = Vault(cfg["vault"], policy=self.policy)
         self.queue: asyncio.Queue[Task] = asyncio.Queue()
         self.workers, self.retries = workers, retries
@@ -123,25 +127,67 @@ class Orchestrator:
                  finished=datetime.now().isoformat(timespec="seconds"))
         return r
 
+    # ---------------- 统一安全出口（R2-P0-01 A3） ----------------
+    async def _dispatch(self, name: str, task: Task, ctx: str, level: str) -> Result:
+        """Task → 约束 → 敏感度 →（Metered 内预算预占）→ Harness。
+
+        所有真正把内容发给执行器的路径都必须走这里：正常执行、自动路由、重试、回退、
+        Planner 拆解、DAG 依赖传递、团队审计/打回/交付汇总。
+        任何一关不通过 → 抛异常由调用方转成明确的失败结果，**绝不降级放行**。
+        """
+        self.caps.check(name, getattr(task, "constraints", None),
+                        trust=self.policy.trust(name))
+        self.policy.check_egress(name, level, label=f"{task.id}:{task.purpose}")
+        return await self._call(name, task, ctx)
+
+    def _blocked_result(self, task: Task, name: str, exc: Exception, level: str) -> Result:
+        code = getattr(exc, "code", type(exc).__name__)
+        r = Result(task.id, name, False, "", 0.0, f"{code}: {exc}")
+        r.context_level = level
+        r.sensitivity = level
+        log.warning("[%s] 拒绝发送 → %s：%s", task.id, name, exc)
+        return r
+
     async def _execute(self, task: Task, j: dict) -> Result:
         name = await self.router.pick(task)
         j["harness"] = name
         # 上下文按"消费者"构建一次；**切换执行器时必须重建**（P0-01：Fallback 复用原上下文
         # 曾经把用户画像/私有记忆整份送给受限执行器）
-        ctx, level = await self.vault.build_context_with_meta(task, harness=name)
-        r = None
+        ctx, ctx_level = await self.vault.build_context_with_meta(task, harness=name)
+        # prompt 本身也可能已包含派生敏感内容（依赖结果/打回意见…）→ 与 ctx 取较高者
+        level = combine(ctx_level, task.sensitivity or "public")
+        r, blocked, blocked_harness = None, None, name
         for attempt in range(self.retries + 1):
             log.info(f"[{task.id}] → {name} (try {attempt+1})")
-            r = await self._call(name, task, ctx)
+            try:
+                r = await self._dispatch(name, task, ctx, level)
+            except (CapabilityError, SensitivityBlocked) as e:
+                blocked, r = e, None
+                break
             if r.ok or (r.error or "").startswith("budget_exceeded"):
                 break
-        if not r.ok and name != self.router.cfg["default"]:      # 失败兜底
-            fb = self.router.cfg["default"]
-            log.warning(f"[{task.id}] {name} 失败，回退 {fb}（上下文按 {fb} 的信任域重建）")
-            ctx, level = await self.vault.build_context_with_meta(task, harness=fb)
-            j["harness"] = fb                                    # 实际执行器身份（P1-01）
-            r = await self._call(fb, task, ctx)
+        default = self.router.cfg["default"]
+        constraints = getattr(task, "constraints", None)
+        can_fallback = (blocked is None and r is not None and not r.ok
+                        and name != default
+                        and (constraints is None or constraints.allow_fallback))
+        if can_fallback:
+            fb = default
+            log.warning(f"[{task.id}] {name} 失败，回退 {fb}（上下文/约束/敏感度重新校验）")
+            ctx_fb, ctx_level_fb = await self.vault.build_context_with_meta(task, harness=fb)
+            level_fb = combine(ctx_level_fb, task.sensitivity or "public")
+            try:
+                r = await self._dispatch(fb, task, ctx_fb, level_fb)
+                j["harness"] = fb                                # 实际执行器身份（P1-01）
+                level = level_fb
+            except (CapabilityError, SensitivityBlocked) as e:
+                blocked, r, blocked_harness = e, None, fb
+                log.warning(f"[{task.id}] 回退被拒绝（{e}）：不得扩大授权范围")
+        if blocked is not None:
+            r = self._blocked_result(task, blocked_harness, blocked, level)
         r.context_level = level                                  # 供下游派生载荷定级
+        r.sensitivity = level
+        r.derived_from = list(task.derived_from)
         j["harness"] = r.harness or j.get("harness")
         await self.vault.save_result(task, r)
         self.results[task.id] = r

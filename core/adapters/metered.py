@@ -38,10 +38,16 @@ class Metered(Adapter):
         try:
             r = await self.inner.run(task, context)
         except asyncio.CancelledError:
-            await self.tracker.release(token)
+            # 已经发出去过请求：取消 ≠ 供应商没计费 → 记 SETTLEMENT_UNKNOWN 并保留风险额度
+            await self.tracker.settle_unknown(token, task=task,
+                                              reason="cancelled after dispatch",
+                                              started=started)
             raise
-        except BaseException:
-            await self.tracker.release(token)
+        except BaseException as e:
+            # 同理：无法证明"从未发出请求"，不得直接按 0 释放（R2-P1-02 C4）
+            await self.tracker.settle_unknown(token, task=task,
+                                              reason=f"{type(e).__name__}: {e}",
+                                              started=started)
             raise
         await self.tracker.settle(token, task=task, result=r, started=started,
                                   prompt_text=(context or "") + task.prompt)

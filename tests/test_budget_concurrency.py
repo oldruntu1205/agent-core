@@ -8,6 +8,7 @@
   5. 账本对账 reconcile()
 """
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -93,7 +94,8 @@ async def case_concurrency():
         await stress(n, n)
 
 
-async def case_failure_release():
+async def case_failure_settlement_unknown():
+    """R2-P1-02 C4：异常后不得宣称"没产生费用"——记 SETTLEMENT_UNKNOWN + 风险额度。"""
     tmp = tempfile.mkdtemp(prefix="budget_fail_")
     try:
         tracker = make_tracker(tmp, daily=1.0, per_call=0.01)
@@ -104,13 +106,19 @@ async def case_failure_release():
             except RuntimeError:
                 pass
         assert tracker.pending()["count"] == 0, tracker.pending()
-        assert not tracker.records, "失败调用不记账（预占已释放）"
-        print("✅ 失败释放：异常路径不残留预占、不产生账本记录")
+        unknown = [r for r in tracker.records if r.get("status") == "SETTLEMENT_UNKNOWN"]
+        assert len(unknown) == 3, tracker.records
+        assert unknown[0]["cost"] == 0.0 and unknown[0]["risk_cost"] == 0.01, unknown[0]
+        risk = tracker.pending_settlement()
+        assert risk["count"] == 3 and abs(risk["risk_cost"] - 0.03) < 1e-9, risk
+        # 风险额度计入准入：预算只够 100 次，再预留 3 次仍应通过；但风险会占额度
+        assert tracker.totals[("*", tracker.now().strftime("%Y-%m-%d"))]["calls"] == 3
+        print(f"✅ 异常结算：3 次 SETTLEMENT_UNKNOWN + 风险额度 {risk['risk_cost']:.2f}（不静默记 0）")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-async def case_cancel_release():
+async def case_cancel_settlement_unknown():
     tmp = tempfile.mkdtemp(prefix="budget_cancel_")
     try:
         tracker = make_tracker(tmp, daily=1.0, per_call=0.01)
@@ -123,11 +131,110 @@ async def case_cancel_release():
             await task
         except asyncio.CancelledError:
             pass
-        assert tracker.pending()["count"] == 0, "取消后必须释放预占"
-        print("✅ 取消释放：任务被取消后预占清零")
+        assert tracker.pending()["count"] == 0
+        unknown = [r for r in tracker.records if r.get("status") == "SETTLEMENT_UNKNOWN"]
+        assert len(unknown) == 1 and unknown[0]["risk_cost"] == 0.01, tracker.records
+        print("✅ 取消结算：预占转为 SETTLEMENT_UNKNOWN + 风险额度（不假定费用为 0）")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+def case_budget_modes():
+    tmp = tempfile.mkdtemp(prefix="budget_mode2_")
+    try:
+        caps = {"model": "fake", "input": 1.0, "output": 2.0,
+                "max_input_tokens": 1000, "max_output_tokens": 500}
+        hard = UsageTracker({"ledger": os.path.join(tmp, "a.jsonl")}, {"fake": {"pricing": caps}})
+        assert hard.budget_mode("fake") == "hard", hard.budget_mode("fake")
+        bound = hard._upper_bound("fake")
+        assert abs(bound - (1000 * 1.0 + 500 * 2.0) / 1_000_000) < 1e-9, bound
+        # 峰值倍率必须计入上界（高峰价 = 闲时价 × 2）
+        caps_peak = dict(caps, peak={"multiplier": 2})
+        hp = UsageTracker({"ledger": os.path.join(tmp, "b.jsonl")}, {"fake": {"pricing": caps_peak}})
+        assert abs(hp._upper_bound("fake") - bound * 2) < 1e-9
+        # 无上限 → SOFT
+        soft = UsageTracker({"ledger": os.path.join(tmp, "c.jsonl")},
+                            {"fake": {"pricing": {"model": "f", "input": 1.0, "output": 2.0}}})
+        assert soft.budget_mode("fake") == "soft"
+        # 订阅制 → UNMETERED
+        sub = UsageTracker({"ledger": os.path.join(tmp, "d.jsonl")},
+                           {"fake": {"pricing": {"billing": "subscription"}}})
+        assert sub.budget_mode("fake") == "unmetered"
+        print("✅ C2 预算模式：caps 齐全=HARD（含峰值倍率）/ 缺 caps=SOFT / 订阅=UNMETERED")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def case_overrun():
+    tmp = tempfile.mkdtemp(prefix="budget_overrun_")
+    try:
+        tracker = make_tracker(tmp, daily=10.0, per_call=0.001)
+        token = await tracker.reserve("fake")
+        # 实际费用 = 0.002 > 预占 0.001 → 超额
+        result = Result("t", "fake", True, "ok", 0.0,
+                        usage={"input": 1000, "cached": 0, "output": 1000})
+        rec = await tracker.settle(token, task=Task(prompt="x"), result=result,
+                                   started=tracker.now(), prompt_text="x")
+        assert rec.get("overrun") is True, rec
+        assert tracker.overrun_harnesses() == ["fake"]
+        with open(tracker.ledger, encoding="utf-8") as f:
+            assert any(json.loads(l).get("overrun") for l in f if l.strip())
+        # 熔断：后续预占被拒绝
+        try:
+            await tracker.reserve("fake")
+        except BudgetExceeded as e:
+            assert "budget_overrun" in str(e), e
+        else:
+            raise AssertionError("超额后必须熔断")
+        tracker.clear_overrun()
+        await tracker.reserve("fake")
+        print("✅ C3 实际费用超出预占：账本记 overrun、熔断后续调用、clear 后恢复")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+async def case_http_caps():
+    """C3：HTTP 适配器必须把"输出上限"真正下发，并在输入超限时不发请求。"""
+    from core.adapters import http_openai as H
+    adapter = H.OpenAIHTTPAdapter("deepseek", {
+        "type": "http_openai", "base_url": "http://x", "model": "m", "api_key": "k",
+        "pricing": {"model": "m", "input": 1.0, "output": 2.0,
+                    "max_input_tokens": 100, "max_output_tokens": 50}})
+    task = Task(prompt="hi")
+    body = adapter.build_payload(task)
+    assert body.get("max_tokens") == 50, body
+    long_task = Task(prompt="字" * 500)
+    assert adapter.input_over_cap(long_task), "输入超上限应被识别"
+
+    seen = {}
+
+    class Resp:
+        def raise_for_status(self): pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 50}}
+
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, headers=None, json=None):
+            seen["url"], seen["json"] = url, json
+            return Resp()
+
+    orig = H.httpx.AsyncClient
+    H.httpx.AsyncClient = Client
+    try:
+        r = await adapter.run(task)
+        blocked = await adapter.run(long_task)
+    finally:
+        H.httpx.AsyncClient = orig
+    assert seen["json"]["max_tokens"] == 50, seen
+    assert r.ok and r.truncated is True, r
+    assert blocked.ok is False and "input_tokens_over_cap" in (blocked.error or ""), blocked
+    print("✅ C3 HTTP：max_tokens 真实下发；finish_reason=length 标记 truncated；输入超限不发请求")
 
 async def case_restart_recovery():
     tmp = tempfile.mkdtemp(prefix="budget_restart_")
@@ -152,8 +259,19 @@ async def case_restart_recovery():
 async def case_hard_vs_soft():
     tmp = tempfile.mkdtemp(prefix="budget_mode_")
     try:
-        hard = make_tracker(tmp, daily=1.0, per_call=0.01)
-        assert hard.budget_mode("fake") == "hard"
+        # 只有"人工写的 max_cost_per_call"不算 HARD：缺可执行输出上限 → SOFT
+        soft_explicit = make_tracker(tmp, daily=1.0, per_call=0.01)
+        assert soft_explicit.budget_mode("fake") == "soft", \
+            "仅配置 max_cost_per_call 不得标记为 HARD（R2-P1-02 C2）"
+        # 补上输入/输出上限 → HARD
+        caps_cfg = {"type": "http_openai",
+                    "pricing": {"model": "fake", "input": 1.0, "output": 1.0,
+                                "max_input_tokens": 1000, "max_output_tokens": 1000}}
+        hard = UsageTracker({"ledger": os.path.join(tmp, "hard.jsonl"),
+                             "budget": {"daily": 1.0, "on_exceed": "block",
+                                        "per_harness": {"fake": {"max_cost_per_call": 0.01}}}},
+                            {"fake": caps_cfg})
+        assert hard.budget_mode("fake") == "hard", hard.budget_mode("fake")
         hard_rec = hard._make_record(Task(prompt="x"),
                                      Result("t", "fake", True, "ok", 0.0,
                                             usage={"input": 1, "cached": 0, "output": 1}),
@@ -188,8 +306,11 @@ async def case_calls_limit():
 
 async def main():
     await case_concurrency()
-    await case_failure_release()
-    await case_cancel_release()
+    await case_failure_settlement_unknown()
+    await case_cancel_settlement_unknown()
+    case_budget_modes()
+    await case_overrun()
+    await case_http_caps()
     await case_restart_recovery()
     await case_hard_vs_soft()
     await case_calls_limit()

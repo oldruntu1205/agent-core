@@ -145,18 +145,26 @@ class Planner:
         picked = await self.o.router.pick(Task(prompt=s.prompt))
         return picked
 
-    def _with_deps(self, s: SubTask, plan: Plan, harness: str) -> str:
+    def _with_deps(self, s: SubTask, plan: Plan, harness: str) -> tuple[str, str]:
+        """拼依赖上下文，返回 (prompt, prompt 自身的最高敏感级)。
+
+        R2-P0-01：过滤**之后**再定级 —— 被替换成 REDACTED 的依赖内容不再抬高等级；
+        定级结果会写进 Task.sensitivity，若之后发生 Fallback，编排层会按新执行器的
+        信任域**重新校验**（不依赖"当初是按谁过滤的"）。
+        """
         if not s.deps:
-            return s.prompt
+            return s.prompt, "public"
         pol = self.policy
-        parts = []
+        parts, chunks = [], []
         for d in s.deps:
             dep = plan.subtasks[d].result
             text = (dep.output or "")[:self.dep_chars] if dep else ""
             lvl = pol.classify_result(dep) if dep else "internal"
             text = pol.filter_text(text, lvl, harness, f"前置任务 {d} 的结果", derived=True)
             parts.append(f"## 前置任务 {d} 的结果\n{text}")
-        return "\n\n".join(parts) + f"\n\n## 你的任务\n{s.prompt}"
+            chunks.append((text, lvl))
+        prompt = "\n\n".join(parts) + f"\n\n## 你的任务\n{s.prompt}"
+        return prompt, pol.effective_level(chunks, harness)
 
     async def _run_sub(self, s: SubTask, plan: Plan, done: dict[str, asyncio.Event]):
         for d in s.deps:
@@ -172,8 +180,10 @@ class Planner:
                 harness = await self._resolve_harness(s)
                 s.harness = harness
                 log.info(f"[{plan.id}/{s.id}] ▶ {harness}: {s.prompt[:40]}")
+                prompt, sensitivity = self._with_deps(s, plan, harness)
                 s.result = await self.o._run_one(
-                    Task(prompt=self._with_deps(s, plan, harness), harness=harness))
+                    Task(prompt=prompt, harness=harness, sensitivity=sensitivity,
+                         derived_from=[f"deps:{','.join(s.deps)}"] if s.deps else []))
                 s.harness = s.result.harness or harness
                 s.status = "done" if s.result.ok else "failed"
                 log.info(f"[{plan.id}/{s.id}] {'✅' if s.result.ok else '❌'} {s.result.seconds:.1f}s")
@@ -196,16 +206,20 @@ class Planner:
             plan.final = subs[0].result
         else:
             consumer = self.o.router.cfg["default"]
-            parts = "\n\n".join(
-                f"### {s.id}（{s.harness or '-'}，{s.status}）\n{s.prompt}\n\n"
-                + self.policy.filter_text(
+            chunks, rendered = [], []
+            for s in subs:
+                lvl = self.policy.classify_result(s.result) if s.result else "internal"
+                body = self.policy.filter_text(
                     (s.result.output if s.result and s.result.ok
                      else (s.result.error if s.result else "未执行"))[:self.dep_chars],
-                    self.policy.classify_result(s.result) if s.result else "internal",
-                    consumer, f"子任务 {s.id} 产出", derived=True)
-                for s in subs)
+                    lvl, consumer, f"子任务 {s.id} 产出", derived=True)
+                chunks.append((body, lvl))
+                rendered.append(f"### {s.id}（{s.harness or '-'}，{s.status}）\n{s.prompt}\n\n{body}")
+            parts = "\n\n".join(rendered)
             plan.final = await self._judge_call(
                 consumer, Task(purpose="merge", prompt=fill(MERGE_PROMPT, task=goal,
-                                                             merge=plan.merge, parts=parts)))
+                                                             merge=plan.merge, parts=parts),
+                               sensitivity=self.policy.effective_level(chunks, consumer),
+                               derived_from=["merge"]))
         await self._save(plan)
         return plan

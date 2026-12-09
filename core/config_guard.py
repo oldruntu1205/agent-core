@@ -57,25 +57,39 @@ def audit_config(cfg: dict, mode: str | None = None) -> list[dict]:
         add("D2", "warn", "未声明 context_policy：按个人模式（沿用旧注入规则）运行，"
                           "企业部署请显式配置 mode: enterprise")
 
-    # D1：danger-full-access
+    # D1 / D7：沙箱模式必须**结构化解析**，且企业模式要求部署验收记录
+    from core.sandbox import deployment_check, parse_cmd
     for name, hc in _harness_cfgs(cfg).items():
         cmd = hc.get("cmd") or []
-        if any("danger-full-access" in str(x) for x in cmd):
+        parsed = parse_cmd(cmd)["mode"]
+        if parsed in ("danger-full-access", "bypass", "yolo"):
             add("D1", "error" if mode == ENTERPRISE else "warn",
-                f"harness {name} 使用 danger-full-access（不给执行器加沙箱）；"
-                f"企业生产必须改为 workspace-write / read-only 等受控模式")
+                f"harness {name} 的沙箱模式解析为 {parsed}（不给执行器加沙箱）；"
+                f"企业生产必须改为 read-only / workspace-write")
+        elif parsed == "unknown":
+            add("D7", "error" if mode == ENTERPRISE else "warn",
+                f"harness {name} 的沙箱参数无法识别为受控模式（unknown）；"
+                f"企业模式不得使用未经验证的沙箱配置")
+        elif parsed == "unspecified" and hc.get("type") == "cli":
+            add("D7", "error" if mode == ENTERPRISE else "warn",
+                f"harness {name} 是 CLI 执行器但命令里没有可识别的沙箱参数；"
+                f"无法建立安全边界时不得降级为无沙箱运行")
+        if mode == ENTERPRISE:
+            verdict = deployment_check(hc)
+            if not verdict["ok"]:
+                add("D7", "error", f"harness {name} 沙箱验收未通过：{verdict['reason']}")
 
-    # D3 / D7：企业模式必须能建立边界
     if mode == ENTERPRISE:
-        for name, hc in _harness_cfgs(cfg).items():
-            if hc.get("type") == "cli" and not _has_sandbox_flag(hc.get("cmd")):
-                add("D7", "error",
-                    f"harness {name} 是 CLI 执行器但命令里没有可识别的沙箱参数；"
-                    f"无法建立安全边界时不得降级为无沙箱运行")
         approval = (cfg.get("console") or {}).get("approval") or (cfg.get("security") or {}).get("approval")
-        if not approval:
-            add("D3", "warn", "企业模式建议显式配置人工审批策略（security.approval），"
-                              "不可逆操作必须有人确认")
+        if not approval or str(approval).lower() != "required":
+            add("D3", "error", "企业模式必须开启 security.approval: required"
+                               "（人工审批链见 core/approval.py）")
+        # 高风险动作依赖审批链；审批链不可用时不得声称已受控
+        try:
+            from core.approval import ApprovalStore
+            ApprovalStore(cfg)
+        except Exception as e:                      # 存储不可写等问题 → 不能启用
+            add("D3", "error", f"审批链初始化失败：{type(e).__name__}: {e}")
 
     # D4：控制台远程访问鉴权
     console = cfg.get("console") or {}
@@ -121,6 +135,27 @@ def _walk(obj, prefix=""):
             yield from _walk(v, f"{prefix}[{i}]")
     else:
         yield prefix, obj
+
+
+def enforce_startup(cfg: dict, *, logger=None) -> list[dict]:
+    """启动期强制门禁（R2-SEC-04）：企业模式下有 error 就**拒绝启动**。
+
+    不接受任何环境变量开关来跳过 —— 生产门禁不能靠环境变量变成摆设。
+    个人模式保持兼容：只记录告警。
+    """
+    mode = str((cfg.get("context_policy") or {}).get("mode") or PERSONAL).lower()
+    findings = audit_config(cfg, mode=mode)
+    errors = [f for f in findings if f["level"] == "error"]
+    warns = [f for f in findings if f["level"] != "error"]
+    if logger is not None:
+        for f in warns:
+            logger.warning("[config] %s", format_findings([f]))
+    if errors and mode == ENTERPRISE:
+        msg = ("⛔ 企业模式配置自检失败，拒绝启动：\n"
+               + format_findings(errors)
+               + "\n（修正配置后重试；不允许通过环境变量绕过生产门禁）")
+        raise SystemExit(msg)
+    return findings
 
 
 def format_findings(findings: list[dict]) -> str:

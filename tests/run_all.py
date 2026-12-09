@@ -40,6 +40,13 @@ CASES = [
     "test_process_lifecycle.py",    # P1-07 进程树回收
     "test_usage_reconciliation.py", # 成本账本对账
     "test_runtime_stability.py",    # P2-01/04/06/07/08/09
+    # —— V0.2.2 Security Closure 新增 ——
+    "test_context_policy_r2.py",    # R2-P0-01 派生数据跨域（审计/日志/异常/打回/Fallback/未知等级）
+    "test_capability_policy_r2.py", # R2-P1-01 约束贯穿路由/重试/回退 + 能力声明一致性
+    "test_delivery_gate_r2.py",     # R2-P1-04 验证状态机 / 零测试 / 轮次证据
+    "test_archive_access_r2.py",    # R2-P2-06 归档访问 7 态
+    "test_approval_policy.py",      # R2-SEC-01 人工审批链
+    "test_console_security.py",     # R2-SEC-02/03/04 票据 / 沙箱结构化 / 启动门禁
 ]
 
 

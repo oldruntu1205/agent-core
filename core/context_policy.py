@@ -76,6 +76,31 @@ def _norm_rel(rel) -> str:
     return str(rel or "").replace("\\", "/").lstrip("/")
 
 
+def combine(*levels) -> str:
+    """取若干数据级的**最高**等级（未知名 → 最高级）。
+
+    R2-P0-01 核心：派生数据的默认等级不得低于其输入中的最高等级。
+    """
+    top = "public"
+    for lv in levels:
+        if lv is None:
+            continue
+        if rank(lv) > RANK[top]:
+            top = norm_level(lv)
+    return top
+
+
+class SensitivityBlocked(PermissionError):
+    """内容等级高于目标信任域允许值 —— 调用方必须拒绝发送（不得降级）。"""
+
+    code = "SENSITIVITY_BLOCKED"
+
+    def __init__(self, harness: str | None, level: str, label: str = ""):
+        super().__init__(f"{self.code}: {label or '内容'} level={normal_level(level)} "
+                         f"→ {harness or '-'}")
+        self.harness, self.level, self.label = harness, level, label
+
+
 class ContextPolicy:
     """一次运行内的唯一分级/过滤策略对象（Orchestrator 持有一个，下游共享）。"""
 
@@ -215,6 +240,37 @@ class ContextPolicy:
         if ok:
             return text
         return f"{REDACTED} [{label or '内容'} · level={normal_level(level)}]"
+
+    # ---------------- 统一安全出口（R2-P0-01 A3） ----------------
+    def allows_egress(self, harness: str | None, level, derived: bool = True) -> bool:
+        """这段内容能否**发送给**该执行器。derived=True 走派生载荷上限（默认更严）。"""
+        return (self.allows_derived(harness, level) if derived
+
+                else self.allows(harness, level))
+
+    def check_egress(self, harness: str | None, level, label: str = "",
+                     derived: bool = True) -> None:
+        """不允许就抛 SensitivityBlocked —— 调用方必须**拒绝发送**，不能降级或截断放行。"""
+        if self.allows_egress(harness, level, derived=derived):
+            self.note(harness, label or "egress", level, True, "egress")
+            return
+        self.note(harness, label or "egress", level, False, "egress-blocked")
+        raise SensitivityBlocked(harness, level, label or "egress")
+
+    def effective_level(self, parts, harness: str | None, derived: bool = True) -> str:
+        """计算"实际会进入 prompt 的内容"的最高等级。
+
+        parts: [(text, level), ...]。不允许的段落会被替换成 REDACTED（public），
+        因此它们不再抬高结果等级 —— 这是"过滤后重新定级"，不是"降低声明等级"。
+        """
+        top = "public"
+        for _text, level in parts:
+            lv = norm_level(level)
+            if not self.allows_egress(harness, lv, derived=derived):
+                continue
+            if rank(lv) > RANK[top]:
+                top = lv
+        return top
 
     def describe(self) -> dict:
         """给证据文档/自检用的策略快照（不含任何内容）。"""

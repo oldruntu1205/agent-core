@@ -30,9 +30,14 @@ def case_adapter_caps():
     acp = adapter_caps(A("acp", {"type": "acp",
                                  "permission": {"allow_kinds": ["read", "search"]}}))
     assert acp == {"read", "search"}, acp
+    # R2-P1-01 B3：有 edit 但 write_roots 为空 → **不算**写能力
     acp_write = adapter_caps(A("acp", {"type": "acp",
                                        "permission": {"allow_kinds": ["read", "edit"]}}))
-    assert "write" in acp_write and "exec" not in acp_write
+    assert "write" not in acp_write and "exec" not in acp_write, acp_write
+    acp_write2 = adapter_caps(A("acp", {"type": "acp",
+                                        "permission": {"allow_kinds": ["read", "edit"],
+                                                       "write_roots": ["/tmp/ok"]}}))
+    assert "write" in acp_write2 and "exec" not in acp_write2
     assert adapter_caps(A("http", {"type": "http_openai"})) == {"text"}
     assert adapter_caps(A("mystery", {"type": "weird"})) == set(), "未知类型必须无能力"
     print("✅ 能力推导：cli/acp/http/未知类型 与真实权限一致（未知 = 空集）")
