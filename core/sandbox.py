@@ -89,18 +89,30 @@ def deployment_check(harness_cfg: dict) -> dict:
         perm = cfg.get("permission") or {}
         writes = list(perm.get("write_roots") or [])
         reads = list(perm.get("allow_roots") or [])
-        if not writes:
-            # 只读 ACP：允许（没有写能力），但必须确有读白名单
-            if not reads:
-                return {"ok": False, "mode": mode or "read-only", "verified_at": verified_at,
-                        "reason": "ACP 执行器缺少 allow_roots"}
-            return {"ok": True, "mode": mode or "read-only", "verified_at": verified_at,
-                    "reason": ""}
-        # 有写能力：写根必须是读根的子集，且必须有验收记录
-        outside = [w for w in writes if not any(str(w).startswith(str(r)) for r in reads)]
+        if not reads:
+            return {"ok": False, "mode": mode or "read-only", "verified_at": verified_at,
+                    "reason": "ACP 执行器缺少 allow_roots"}
+        # 写根必须真的落在**某个读根之内**（规范化真实路径 + 目录边界）。
+        # 不能用字符串前缀：`/srv/work` 与 `/srv/work-other` 前缀相同但互不包含
+        # （L1 反例；路径模块已处理 realpath / normcase / 符号链接）。
+        from core import paths as pathsec
+        read_dirs = [pathsec.resolve_user_path(r) for r in reads]
+        outside = []
+        for w in writes:
+            try:
+                real_w = pathsec.resolve_user_path(w)
+            except (OSError, ValueError):
+                outside.append(w)
+                continue
+            if not any(pathsec.is_inside(r, real_w) for r in read_dirs):
+                outside.append(w)
         if outside:
             return {"ok": False, "mode": mode or "unknown", "verified_at": verified_at,
-                    "reason": f"write_roots 不在 allow_roots 内：{outside[:3]}"}
+                    "reason": f"write_roots 不在 allow_roots 内（含前缀/穿越/链接越界）：{outside[:3]}"}
+        if not writes:
+            # 只读 ACP：允许（没有写能力）
+            return {"ok": True, "mode": mode or "read-only", "verified_at": verified_at,
+                    "reason": ""}
         if not verified_at:
             return {"ok": False, "mode": mode or "unknown", "verified_at": None,
                     "reason": "可写 ACP 执行器缺少 sandbox.verified_at"}

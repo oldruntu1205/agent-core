@@ -22,18 +22,34 @@ class TicketError(PermissionError):
 
 
 class TicketIssuer:
-    """进程内一次性票据签发器（不落盘、不写日志）。"""
+    """进程内一次性票据签发器（不落盘、不写日志）。
 
-    def __init__(self, ttl: int = 30):
+    `_used` 记录 nonce → 过期时间。清理**只删已过期**的条目；若有效条目已达上限，
+    签发直接失败（fail-closed）——绝不能为了腾空间丢掉"仍在有效期内"的已用记录，
+    否则被移除的 nonce 对应票据就可重放（L1 反例）。
+    """
+
+    def __init__(self, ttl: int = 30, max_used: int = 10000):
         self.ttl = int(ttl)
+        self.max_used = max(1, int(max_used))
         self._secret = secrets.token_bytes(32)
-        self._used: set[str] = set()
+        self._used: dict[str, float] = {}       # nonce -> 过期时间戳
 
     def _sign(self, body: str) -> str:
         return hmac.new(self._secret, body.encode(), hashlib.sha256).hexdigest()[:32]
 
+    def _purge_expired(self, now: float) -> None:
+        expired = [n for n, exp in self._used.items() if exp <= now]
+        for n in expired:
+            self._used.pop(n, None)
+
     def issue(self, scope: str = "sse") -> dict:
-        exp = int(time.time()) + self.ttl
+        now = time.time()
+        self._purge_expired(now)
+        if len(self._used) >= self.max_used:
+            # 有效期内的已用票据太多：拒绝签发，而不是删记录腾位置
+            raise TicketError("票据签发过于频繁（已用票据池满），请稍后重试")
+        exp = int(now) + self.ttl
         nonce = secrets.token_urlsafe(12)
         body = f"{scope}:{exp}:{nonce}"
         return {"ticket": f"{body}:{self._sign(body)}", "expires_in": self.ttl,
@@ -55,13 +71,13 @@ class TicketIssuer:
             exp = int(exp_s)
         except ValueError:
             raise TicketError("票据过期时间非法")
-        if time.time() > exp:
+        now = time.time()
+        if now > exp:
             raise TicketError("票据已过期")
+        self._purge_expired(now)
         if nonce in self._used:
             raise TicketError("票据已使用（一次性）")
-        self._used.add(nonce)
-        if len(self._used) > 10000:                 # 简单防膨胀
-            self._used = set(list(self._used)[-5000:])
+        self._used[nonce] = float(exp)
 
 
 def check_auth_header(header: str, token: str) -> bool:

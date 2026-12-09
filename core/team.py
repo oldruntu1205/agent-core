@@ -212,13 +212,16 @@ class TeamTask:
     def verify_failed(self) -> bool:
         return any(not v.get("ok") for v in self.verify)
 
-    def verify_state(self) -> str:
+    def verify_state(self, required: bool | None = None) -> str:
         """**当前轮次**的验证状态（R2-P1-04 D2/D4）。
 
-        历史轮次的失败记录保留在 `self.verify` 里，但不参与当前判定：
-        新一轮通过后旧的失败不应永久阻断；新一轮失败也不能沿用旧 PASS。
+        `required`：外部（确定性闸门）判定"这次是否必须提供实证"。验收项要求实证时，
+        即使任务本身没标 needs_exec、执行器也没有执行能力，也不能返回 NOT_REQUIRED ——
+        否则就是 L1 指出的"全局要求实证 → NOT_REQUIRED 漏过闸门"。
+        历史轮次的失败记录保留在 `self.verify` 里，但不参与当前判定。
         """
-        if not (self.needs_exec or self.can_exec):
+        need = (self.needs_exec or self.can_exec) if required is None else bool(required)
+        if not need:
             return V_NOT_REQUIRED
         cur = [v for v in self.verify if int(v.get("round", 0)) == int(self.rounds)]
         if not cur:
@@ -953,9 +956,15 @@ class TeamRunner:
                 problems.append(f"{t.id} 声明需要执行能力，但执行器 {t.harness} 不能执行命令")
                 continue
             if t.needs_exec or needs_exec_any:
-                state = t.verify_state()
+                # 验收要求实证时，**即使任务漏标 needs_exec / 执行器无 exec 能力**，
+                # 也必须按"需要证据"判定（L1 反例：NOT_REQUIRED 漏过闸门）
+                state = t.verify_state(required=True)
                 if state == V_NOT_RUN:
                     problems.append(f"{t.id} 需要实证，但**当前轮次**没有任何复核证据")
+                elif state == V_NOT_REQUIRED:
+                    problems.append(
+                        f"{t.id} 验收要求实证，但任务既无执行能力也无复核证据"
+                        f"（执行器 {t.harness}）")
                 elif state == V_NO_TESTS:
                     problems.append(f"{t.id} 复核退出码为 0，但实际执行了 0 条测试"
                                     f"（NO_TESTS 不能冒充测试通过）")
@@ -996,6 +1005,8 @@ class TeamRunner:
                 continue
             try:
                 data = parse_audit(r.output)      # JSON 或行式，两种都认
+                # 模型自己写的 level 一律丢弃：等级只能由**可信代码**（材料产出）决定
+                data.pop("level", None)
             except TeamError as e:
                 last_err = e
                 q += ("\n\n上次输出无法解析（%s）。请严格按行式格式重新输出：\n"
@@ -1155,7 +1166,8 @@ class TeamRunner:
         # R2-P0-01：审计报告/checklist/findings 可能引用私有文件、内部结果与测试日志，
         # 必须与子任务产出走**同一套**分级与跨域过滤（历史实现直接 json.dumps 后原样发出）。
         material_level = self._audit_level(run)
-        audit_level = (run.audit or {}).get("level") or material_level
+        from core.context_policy import combine as _combine
+        audit_level = _combine(material_level, (run.audit or {}).get("level") or "public")
         parts = _fmt_parts(run.tasks, policy=self.policy, consumer=self.commander)
         audit_raw = json.dumps({k: v for k, v in (run.audit or {}).items() if k != "cost"},
                                ensure_ascii=False, indent=2)

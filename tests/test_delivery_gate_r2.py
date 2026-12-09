@@ -280,6 +280,42 @@ async def case_console_consistent():
         shutil.rmtree(work, ignore_errors=True)
 
 
+
+async def case_global_exec_requirement_not_required():
+    """L1 反例：验收要求实证，但任务未标 needs_exec 且执行器无执行能力。
+
+    旧闸门只看 (needs_exec or can_exec)，会返回 NOT_REQUIRED 而不阻断：
+    必须按"验收要求"判定为需要证据，并给出明确阻断原因。
+    """
+    work = tempfile.mkdtemp(prefix="r2d_global_")
+    try:
+        class TextOnly:
+            name = "text"
+            cfg = {"type": "http_openai"}
+            tags = []
+
+        orch = FakeOrch(plan_needs_exec(), pass_audit, work)
+        orch.adapters["text"] = FakeAdapter("text", {"type": "http_openai"})
+        plan = {"subtasks": [{"id": "t1", "role": "text", "prompt": "写一段说明（不跑命令）",
+                              "deps": [], "needs_exec": False}],
+                "acceptance": ["测试通过"], "deliverable": "说明"}
+        orch.plan = plan
+
+        runner = TeamRunner(orch, {"commander": "cmd", "auditor": "aud",
+                                   "workers": {"text": ["text"]},
+                                   "deliverables_dir": DELIV, "max_subtasks": 3,
+                                   "audit": {"max_rework": 0}})
+        run = await runner.run("写说明", run_id="r2d-global-exec")
+        t = list(run.tasks.values())[0]
+        assert t.can_exec is False, "前置：执行器应无执行能力"
+        assert t.verify_state(required=True) in ("not_run", "not_required"), t.verify
+        assert any("无执行能力" in b or "没有任何复核证据" in b
+                   for b in run.all_blockers()), run.all_blockers()
+        assert run.state == "review_required", run.state
+        print("✅ L1 反例：验收要求实证但任务无执行能力/无证据 → 阻断（NOT_REQUIRED 不再漏过）")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
 async def main():
     await case_failed_task_blocks()
     await case_skipped_task_blocks()
@@ -289,6 +325,7 @@ async def main():
     await case_rework_rounds()
     await case_rework_current_failure_blocks()
     await case_console_consistent()
+    await case_global_exec_requirement_not_required()
     shutil.rmtree(DELIV, ignore_errors=True)
     print("\n✅ R2-P1-04 交付闸门用例全部通过")
 

@@ -186,11 +186,87 @@ def case_config_structured():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+def case_sandbox_write_root_boundary():
+    """L1 反例：写根必须真的在读根**内**（前缀相同不算）。"""
+    tmp = tempfile.mkdtemp(prefix="sec_wr_")
+    try:
+        from core.sandbox import deployment_check
+        base = os.path.join(tmp, "srv")
+        os.makedirs(os.path.join(base, "work"), exist_ok=True)
+        os.makedirs(os.path.join(base, "work-other"), exist_ok=True)
+        ro = os.path.join(base, "work")
+        rw = os.path.join(base, "work-other")
+        ok = {"type": "acp", "permission": {"allow_roots": [ro], "write_roots": [rw]},
+              "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+        v = deployment_check(ok)
+        assert v["ok"] is False and "不在 allow_roots" in v["reason"], v
+        # 穿越
+        bad2 = {"type": "acp", "permission": {"allow_roots": [ro],
+                                             "write_roots": [os.path.join(ro, "..", "work-other")]},
+                "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+        assert deployment_check(bad2)["ok"] is False
+        # 链接越界（有权限时）
+        link = os.path.join(ro, "link")
+        made = False
+        try:
+            os.symlink(rw, link, target_is_directory=True)
+            made = True
+        except (OSError, NotImplementedError):
+            made = False
+        if made:
+            bad3 = {"type": "acp", "permission": {"allow_roots": [ro],
+                                                 "write_roots": [os.path.join(link, "x")]},
+                    "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+            assert deployment_check(bad3)["ok"] is False, "符号链接越界必须拒绝"
+        # 真正在内部：允许
+        good = {"type": "acp",
+                "permission": {"allow_roots": [ro], "write_roots": [os.path.join(ro, "sub")]},
+                "sandbox": {"verified_at": "2026-12-10T00:00:00"}}
+        assert deployment_check(good)["ok"] is True, deployment_check(good)
+        print("✅ R2-SEC-03 写根边界：同名前缀目录 / .. / 符号链接越界均拒绝，真正子目录放行")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def case_ticket_pool_capacity():
+    """L1 反例：票据池满时不得删除未过期记录（否则可重放）。"""
+    t = TicketIssuer(ttl=60, max_used=3)
+    tickets = [t.issue("sse") for _ in range(3)]
+    for tk in tickets:
+        t.consume(tk["ticket"], "sse")
+    # 池满：拒绝签发，而不是删掉已用记录
+    try:
+        t.issue("sse")
+    except TicketError as e:
+        assert "池满" in str(e) or "拒绝" in str(e), e
+    else:
+        raise AssertionError("池满时必须拒绝签发")
+    # 已用票据仍然不能重放
+    for tk in tickets:
+        try:
+            t.consume(tk["ticket"], "sse")
+        except TicketError:
+            pass
+        else:
+            raise AssertionError("已用票据在池满后仍可重放")
+    # 过期后可清理并继续签发
+    t2 = TicketIssuer(ttl=-1, max_used=2)
+    tk = t2.issue("sse")
+    try:
+        t2.consume(tk["ticket"], "sse")
+    except TicketError:
+        pass
+    t2.issue("sse")            # 过期条目被清理，可以继续签发
+    print("✅ R2-SEC-02 票据池：满则拒签（不删未过期记录），已用票据不可重放")
+
 def main():
     case_ticket()
     case_console_endpoints()
     case_startup_gate()
     case_config_structured()
+    case_sandbox_write_root_boundary()
+    case_ticket_pool_capacity()
     print("\n✅ R2-SEC-01..04 企业安全边界用例全部通过")
 
 
