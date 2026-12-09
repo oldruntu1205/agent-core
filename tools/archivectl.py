@@ -19,6 +19,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core.stdio import utf8_stdio        # noqa: E402
 from core import archive                          # noqa: E402
 from core.orchestrator import load_config         # noqa: E402
 
@@ -80,4 +81,5 @@ def main():
 
 
 if __name__ == "__main__":
+    utf8_stdio()
     sys.exit(main())

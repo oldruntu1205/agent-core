@@ -13,6 +13,10 @@ jobs:
   gate:
     name: gate (${{ matrix.os }} / py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Windows runner 默认 cp1252：不设这两个，打印中文/✅ 会 UnicodeEncodeError
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

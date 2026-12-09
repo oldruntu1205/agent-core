@@ -134,6 +134,8 @@ def format_findings(findings: list[dict]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from core.stdio import utf8_stdio
+    utf8_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     path = "config.yaml"
     mode = None

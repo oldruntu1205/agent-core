@@ -288,6 +288,14 @@ class ProcessSupervisor:
         elif proc.pid:
             await kill_tree(proc.pid, force=True)
             rec.tree_reaped = rec.tree_reaped or ("taskkill" if os.name == "nt" else "killpg")
+        # 显式关闭传输层：POSIX 上否则会在事件循环关闭后由 GC 触发
+        # "RuntimeError: Event loop is closed"，污染门禁输出（不影响退出码，但会误导排障）
+        try:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+        except Exception:
+            pass
         try:
             await asyncio.sleep(0)                     # 让事件循环读回退出状态
         except Exception:

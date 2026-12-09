@@ -60,4 +60,6 @@ if __name__ == "__main__":
     ap.add_argument("--team", action="store_true", help="团队模式：指挥官拆解 → 分派 → 审计 → 交付")
     ap.add_argument("--note", action="append", default=[], help="注入的 Vault 笔记路径")
     a = ap.parse_args()
+    from core.stdio import utf8_stdio
+    utf8_stdio()
     serve() if a.prompt == "serve" else asyncio.run(once(a.prompt, a.to, a.note, a.plan, a.team))

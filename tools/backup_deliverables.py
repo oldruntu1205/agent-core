@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core.stdio import utf8_stdio        # noqa: E402
 from core.orchestrator import load_config          # noqa: E402
 
 LOCKNAME = ".backup.lock"
@@ -469,4 +470,5 @@ def main():
 
 
 if __name__ == "__main__":
+    utf8_stdio()
     sys.exit(main())

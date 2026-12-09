@@ -27,6 +27,12 @@ SPAWN = os.path.join(HERE, "spawn_tree.py")
 
 
 def pid_alive(pid: int) -> bool:
+    """进程是否**仍在运行**（僵尸算已退出）。
+
+    POSIX 上孙进程被回收后可能短暂处于 Z（zombie）状态，此时 `os.kill(pid, 0)` 仍然成功；
+    如果直接按"kill 成功=还活着"判断，会误报"残留进程"（CI 的 ubuntu job 就是这么红的）。
+    这里读 /proc/<pid>/stat 的状态位，Z 视为已退出。
+    """
     if not pid:
         return False
     if os.name == "nt":
@@ -34,10 +40,21 @@ def pid_alive(pid: int) -> bool:
                            capture_output=True, text=True)
         return str(pid) in (p.stdout or "")
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
         return False
+    return state != "Z"
+
+
+def assert_pid_gone(pid: int, label: str, timeout: float = 3.0) -> None:
+    """等进程真正消失（给内核/init 回收留时间），超时才判失败。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not pid_alive(pid):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"{label}：进程 {pid} 仍在运行（等待 {timeout}s 后）")
 
 
 def sizes(tmp):
@@ -64,7 +81,7 @@ async def case_timeout_reaps_tree():
         assert rec.tree_reaped in ("job", "taskkill", "killpg"), rec.tree_reaped
         assert_frozen(marker, "超时")
         gpid = int(open(pidfile, encoding="utf-8").read().strip()) if os.path.exists(pidfile) else 0
-        assert not pid_alive(gpid), f"孙进程 {gpid} 仍在运行"
+        assert_pid_gone(gpid, "超时")
         assert not sup.active, sup.active
         print(f"✅ 超时：进程树已回收（{rec.tree_reaped}），孙进程已退出，标记文件停止增长")
     finally:
@@ -87,7 +104,7 @@ async def case_cancel_reaps_tree():
             pass
         assert_frozen(marker, "取消")
         gpid = int(open(pidfile, encoding="utf-8").read().strip()) if os.path.exists(pidfile) else 0
-        assert not pid_alive(gpid), f"孙进程 {gpid} 仍在运行"
+        assert_pid_gone(gpid, "取消")
         assert not sup.active
         print("✅ 取消：CancelledError 上抛，进程树已回收，标记文件停止增长")
     finally:

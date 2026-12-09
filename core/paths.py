@@ -99,12 +99,19 @@ def is_inside(base, path) -> bool:
 def safe_join(base, *parts, field: str = "path") -> str:
     """把不可信的若干段拼到 base 下，并保证解析后仍在 base 内。
 
+    每个 part 必须是**单段**：含有 `/` 或 `\\` 一律拒绝。
+    反斜杠在 POSIX 上是合法文件名字符 —— 只在 Windows 上才当分隔符；如果按平台判断，
+    同一份输入在 Win/Linux 会得到不同结论（CI 上就是这样暴露的：`"..\\x"` 在 Linux
+    被当普通文件名接受，在 Windows 被拒绝）。这里统一按最严的跨平台语义处理。
+
     返回**解析后**的绝对路径（调用方拿它落盘就不会再被链接改写）。
     """
     for p in parts:
         s = str(p)
         if os.path.isabs(s) or s.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", s):
             raise PathSecurityError(f"{field} 不能是绝对路径: {s!r}")
+        if "/" in s or "\\" in s:
+            raise PathSecurityError(f"{field} 必须是单段路径（不允许分隔符）: {s!r}")
     target = os.path.join(_real(str(base)), *[str(p) for p in parts])
     if not is_inside(base, target):
         raise PathSecurityError(f"{field} 越出授权根 {base}: {target}")
