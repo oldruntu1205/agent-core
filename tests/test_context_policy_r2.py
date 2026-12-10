@@ -471,10 +471,12 @@ async def case_audit_retry_level():
         # 两次审计的真实等级序列必须是 private → public（否则用例无法区分"是否累计"）
         assert orch.audit_levels_seen == ["private", "public"], orch.audit_levels_seen
         assert (run.audit or {}).get("level") == "private", run.audit.get("level")
-        # 变异敏感性：若实现丢弃首次失败的等级，结果会退化成 public —— 该断言将失败
+        # 变异敏感性：_audit_level() 的下限是 internal，所以丢弃首败等级会得到 internal；
+        # 实际结果必须是 private —— 二者不同即证明该断言能检出"只看最后一次"的实现
         from core.context_policy import combine
-        without_history = combine("public", "public")
-        assert without_history == "public" and run.audit.get("level") != without_history, \
+        without_history = combine("internal", "public")
+        assert without_history == "internal", without_history
+        assert run.audit.get("level") != without_history, \
             "用例必须能区分「累计首败等级」与「只看最后一次」"
         prompts = [p for h, purpose, p, _lvl, ok in orch.sent
                    if h == RESTRICTED and purpose == "team_deliver" and ok]
@@ -501,4 +503,13 @@ async def main():
     print("\n✅ R2-P0-01 派生数据跨域收口用例全部通过（泄露 0）")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    import sys as _sys
+    _names = _sys.argv[1:]
+    if _names:
+        async def _only():
+            for _n in _names:
+                await globals()[_n]()
+        asyncio.run(_only())
+    else:
+        asyncio.run(main())
