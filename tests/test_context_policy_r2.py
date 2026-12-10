@@ -52,7 +52,7 @@ class EgressOrch:
 
     def __init__(self, policy, *, plan, work_out, audit_out, work_ok=True,
                  work_error=None, work_level="private", audit_ctx_level=None,
-                 audit_fail=False, audit_fail_times=0):
+                 audit_fail=False, audit_fail_times=0, audit_levels=None):
         self.policy = policy
         self.plan, self.work_out, self.audit_out = plan, work_out, audit_out
         self.work_ok, self.work_error, self.work_level = work_ok, work_error, work_level
@@ -61,6 +61,8 @@ class EgressOrch:
         self.audit_fail = audit_fail
         self.audit_fail_times = audit_fail_times
         self.audit_calls = 0
+        self.audit_levels = audit_levels or []
+        self.audit_levels_seen = []
         self.sent = []            # (harness, purpose, prompt, level, allowed)
         self.vault = type("V", (), {"write": staticmethod(self._write)})()
         # TeamRunner 需要看适配器集合来判定能力；用与真实配置一致的假适配器
@@ -85,6 +87,10 @@ class EgressOrch:
         self.sent.append((task.harness, task.purpose, task.prompt, level, True))
         if task.purpose == "team_audit":
             self.audit_calls += 1
+            idx = min(self.audit_calls - 1, max(len(self.audit_levels) - 1, 0))
+            if self.audit_levels:
+                self.audit_ctx_level = self.audit_levels[idx]
+            self.audit_levels_seen.append(self.audit_ctx_level or level)
         if task.purpose == "team_audit" and (
                 self.audit_fail or self.audit_calls <= self.audit_fail_times):
             r = Result(task.id, task.harness, False, "", 0.0,
@@ -458,11 +464,18 @@ async def case_audit_retry_level():
         orch = EgressOrch(pol, plan=plan_for(), work_out="公开产出",
                           audit_out=audit(evidence=AUDIT_EVIDENCE),
                           work_level="public", audit_ctx_level="private",
-                          audit_fail_times=1)
+                          audit_fail_times=1, audit_levels=["private", "public"])
         run = await TeamRunner(orch, team_cfg(base, RESTRICTED, TRUSTED, TRUSTED)).run(
             "目标", run_id="r2-audretry")
         assert orch.audit_calls == 2, orch.audit_calls
+        # 两次审计的真实等级序列必须是 private → public（否则用例无法区分"是否累计"）
+        assert orch.audit_levels_seen == ["private", "public"], orch.audit_levels_seen
         assert (run.audit or {}).get("level") == "private", run.audit.get("level")
+        # 变异敏感性：若实现丢弃首次失败的等级，结果会退化成 public —— 该断言将失败
+        from core.context_policy import combine
+        without_history = combine("public", "public")
+        assert without_history == "public" and run.audit.get("level") != without_history, \
+            "用例必须能区分「累计首败等级」与「只看最后一次」"
         prompts = [p for h, purpose, p, _lvl, ok in orch.sent
                    if h == RESTRICTED and purpose == "team_deliver" and ok]
         assert prompts
