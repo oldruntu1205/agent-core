@@ -52,13 +52,15 @@ class EgressOrch:
 
     def __init__(self, policy, *, plan, work_out, audit_out, work_ok=True,
                  work_error=None, work_level="private", audit_ctx_level=None,
-                 audit_fail=False):
+                 audit_fail=False, audit_fail_times=0):
         self.policy = policy
         self.plan, self.work_out, self.audit_out = plan, work_out, audit_out
         self.work_ok, self.work_error, self.work_level = work_ok, work_error, work_level
         # 审计自身注入的上下文等级（模拟 trusted auditor 读到了私有记忆）
         self.audit_ctx_level = audit_ctx_level
         self.audit_fail = audit_fail
+        self.audit_fail_times = audit_fail_times
+        self.audit_calls = 0
         self.sent = []            # (harness, purpose, prompt, level, allowed)
         self.vault = type("V", (), {"write": staticmethod(self._write)})()
         # TeamRunner 需要看适配器集合来判定能力；用与真实配置一致的假适配器
@@ -81,7 +83,10 @@ class EgressOrch:
             return Result(task.id, task.harness, False, "", 0.0,
                           f"SENSITIVITY_BLOCKED: {e}", sensitivity=level)
         self.sent.append((task.harness, task.purpose, task.prompt, level, True))
-        if task.purpose == "team_audit" and self.audit_fail:
+        if task.purpose == "team_audit":
+            self.audit_calls += 1
+        if task.purpose == "team_audit" and (
+                self.audit_fail or self.audit_calls <= self.audit_fail_times):
             r = Result(task.id, task.harness, False, "", 0.0,
                        f"audit crashed: {AUDIT_EVIDENCE}", cost=0.001)
             r.context_level = self.audit_ctx_level or level
@@ -153,7 +158,7 @@ async def case_private_audit_to_restricted_commander():
         assert prompts, "受限 Commander 应至少收到交付请求（内容被脱敏）"
         leaks = count_leaks(prompts)
         assert leaks == 0, f"受限 Commander 收到了私有证据（{leaks} 处）"
-        assert REDACTED in prompts[0], "脱敏应留下明确标记而不是静默消失"
+        assert all(REDACTED in p for p in prompts), "脱敏应留下明确标记而不是静默消失"
         assert run.final, "仍应产出交付正文"
         print(f"✅ A4-1 私有审计证据不泄露给受限 Commander（泄露 {leaks} 次，含 REDACTED 标记）")
     finally:
@@ -391,7 +396,8 @@ async def case_audit_own_context_level():
         assert (run.audit or {}).get("level") == "private", run.audit.get("level")
         prompts = [p for h, purpose, p, _lvl, ok in orch.sent
                    if h == RESTRICTED and purpose == "team_deliver" and ok]
-        assert prompts and AUDIT_EVIDENCE not in prompts[0], "审计自身私有上下文被外发"
+        assert prompts, "应至少有一次交付请求"
+        assert all(AUDIT_EVIDENCE not in p for p in prompts), "审计自身私有上下文被外发"
         print("✅ L1 反例：审计自身 context_level=private 被并入审计等级，受限 Commander 收不到")
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -443,6 +449,28 @@ async def case_audit_failure_path_level():
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
+
+async def case_audit_retry_level():
+    """L1 新增要求：首次审计失败（private）→ 重试成功（public），等级必须仍为 private。"""
+    base = tempfile.mkdtemp(prefix="r2_audretry_")
+    try:
+        pol = policy_for(derived_max="internal")
+        orch = EgressOrch(pol, plan=plan_for(), work_out="公开产出",
+                          audit_out=audit(evidence=AUDIT_EVIDENCE),
+                          work_level="public", audit_ctx_level="private",
+                          audit_fail_times=1)
+        run = await TeamRunner(orch, team_cfg(base, RESTRICTED, TRUSTED, TRUSTED)).run(
+            "目标", run_id="r2-audretry")
+        assert orch.audit_calls == 2, orch.audit_calls
+        assert (run.audit or {}).get("level") == "private", run.audit.get("level")
+        prompts = [p for h, purpose, p, _lvl, ok in orch.sent
+                   if h == RESTRICTED and purpose == "team_deliver" and ok]
+        assert prompts
+        assert all(AUDIT_EVIDENCE not in p for p in prompts), "重试成功后私有证据被外发"
+        print("✅ L1 要求：首败 private + 重试 public → 等级仍取 private，全部交付提示均无泄露")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
 async def main():
     await case_private_audit_to_restricted_commander()
     await case_private_test_log()
@@ -456,6 +484,7 @@ async def main():
     await case_audit_own_context_level()
     await case_historical_verify_levels()
     await case_audit_failure_path_level()
+    await case_audit_retry_level()
     print("\n✅ R2-P0-01 派生数据跨域收口用例全部通过（泄露 0）")
 
 

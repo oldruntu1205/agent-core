@@ -339,6 +339,9 @@ def case_verify_classification():
     multi = ("test result: ok. 1 passed; 0 failed; 0 ignored\n"
              "test result: FAILED. 0 passed; 1 failed; 0 ignored")
     assert T.TeamRunner._classify_verify(ok, multi, None, None) == T.V_FAILED
+    # 前段报错、后段通过（pytest 的 error 计数）
+    assert T.TeamRunner._classify_verify(
+        ok, "1 error in 0.10s\n1 passed in 0.10s", None, None) == T.V_FAILED
     assert T.TeamRunner._classify_verify(ok, "", 0, 0) == T.V_NO_TESTS
     assert T.TeamRunner._classify_verify(SimpleNamespace(exit=0, timed_out=False),
                                          "Ran 0 tests", 0, 0) == T.V_NO_TESTS

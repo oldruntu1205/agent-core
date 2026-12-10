@@ -890,6 +890,8 @@ class TeamRunner:
                 failed_vals.append(int(v))
         _collect(r"(\d+)\s+failed", failed_vals)
         _collect(r"(\d+)\s+failing", failed_vals)
+        # pytest 的 "1 error in 0.1s"（与 failed 并列统计，不能漏）
+        _collect(r"(\d+)\s+errors?\b", failed_vals)
         # cargo：可能有多段（每个测试二进制一段）
         for m in re.finditer(r"test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed", t, re.I):
             ran_vals.append(int(m.group(1)))
